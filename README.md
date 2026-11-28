@@ -213,16 +213,56 @@ allowed under System Settings > Privacy & Security > **Open Anyway**, and Window
 ## Pirates
 
 Pick a class, its abilities and your guns under **LOADOUT** in the main menu
-before a raid. Each class picks one passive ability, always on, and one active
-ability on Q, from the ones it offers. Every pirate carries 3 guns, in the
-order you pick them.
+before a raid: the class cards along the top pick the pirate, and the
+**ABILITIES**, **GUNS** and **SKILLS** tabs under them hold their abilities,
+their guns and their class's skill tree. Each class picks one passive ability,
+always on, and one active ability on Q, from the ones it offers; each active's
+card lists the skill paths that build on it and how far you've bought them.
+Every pirate carries 3 guns, in the order you pick them. Each key is shown
+beside what it changes: Q and E (a gamepad's bumpers) either side of the
+classes, Shift+TAB and TAB (the triggers) either side of the tabs, LEFT and
+RIGHT (the d-pad) on either side of the skill paths, ENTER (A) on the buy
+button of the path picked, and ESC on DONE.
 
 Passives show as chips under your bars and on each crewmate's card, alongside
 a Doctor's ward.
 
+### Skills
+
+What you take home from each run is banked, and the **SKILLS** tab of the
+loadout spends it on your classes' skill trees. A path is bought rank by rank,
+and each path builds on one active ability, doing nothing while the other is
+picked. The Bulwark's three paths all build on the riot shield; each one's
+first rank unlocks it and every rank after improves it. The Hacker's two paths
+each improve one of their abilities from the first rank, with nothing to
+unlock:
+
+| Path | Class | Builds on | Ranks | What it does |
+| --- | --- | --- | --- | --- |
+| Mirror plate | Bulwark | Riot shield | 6 | Shots the shield stops fly back at the station, weaker, and sometimes wide |
+| Charge siphon | Bulwark | Riot shield | 6 | Raised inside a Conductor's field, the shield drinks it and runs longer |
+| Bastion | Bulwark | Riot shield | 11 | Raising the shield bubbles the crewmates nearby; the bubble soaks up harm until it pops or fades |
+| Wide net | Hacker | Hack | 10 | A hack reaches further around the crosshair |
+| Deep freeze | Hacker | Blackout | 10 | A blackout freezes longer and burns the frozen guards |
+
+Each path's panel shows what it does now and what the next rank brings, with
+the numbers that rank raises picked out in green.
+
+Solo and multiplayer progress are kept apart: a solo raid banks into your
+solo bank and plays with your solo ranks, and a run you host or join banks
+into your multiplayer bank and plays with your multiplayer ranks. Neither
+spends or unlocks anything in the other. There's nothing to switch: the
+**LOADOUT** in the main menu always shows and buys into your solo progress,
+and the crew lobby, which has the same class cards and tabs, always shows and
+buys into your multiplayer progress, as the label at the right of the tabs
+says. They're kept in `progress-solo.txt` and `progress-multiplayer.txt` in
+the DOZD folder. Online, the multiplayer ranks
+of the class you play go to the host with your loadout.
+
 Online, a crew holds at most one of each class, so up to 5 pirates. Host or
 join one under **MULTIPLAYER**. Hosting opens a lobby where everyone picks a
-free class, their abilities and their guns, then the host starts the run;
+free class, their abilities and their guns, and spends their multiplayer
+credits on skills, then the host starts the run;
 after each run the crew returns to the lobby. Every time you host you get a
 fresh room code, shown with your address: friends need both to join, and the
 session is encrypted with it, so strangers who stumble on your port can't get
@@ -300,7 +340,8 @@ cargo run --release -- headless --seed 1 --runs 20
 
 Options: `--seed N`, `--runs N`, `--crew 1-8`,
 `--class gunner|engineer|bulwark|hacker|doctor|mixed` (bots' class; mixed rotates),
-`--passive NAME` and `--active NAME` (e.g. `ricochet`, `riotshield`; for the bots whose class has it), `--bot random|idle`,
+`--passive NAME` and `--active NAME` (e.g. `ricochet`, `riotshield`; for the bots whose class has it),
+`--skill PATH=RANK`, repeatable (e.g. `--skill reflect=6 --skill bastion=11`; for the bots whose class has the path), `--bot random|idle`,
 `--time SECS` (per-run limit), `--hz N` (steps per game second).
 
 ## Development

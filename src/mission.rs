@@ -11,6 +11,7 @@ use crate::net::{LocalId, LocalPlayer, NetMode, SittingOut, authority};
 use crate::player::{DASH_COOLDOWN, Dash, OFF_DECK, PirateStatus, Player, slot_color};
 use crate::room::{DECKS, Heist, RoomGrid};
 use crate::settings::Settings;
+use crate::skills::{Progression, Track};
 use crate::stats::RunStats;
 use crate::vault::VaultTier;
 use crate::{GameState, Rng};
@@ -101,6 +102,7 @@ impl Plugin for MissionViewPlugin {
                     update_extraction_hud,
                     update_got_out,
                     update_results.run_if(in_state(GameState::Over)),
+                    update_banked.run_if(in_state(GameState::Over)),
                     update_results_table.run_if(in_state(GameState::Over)),
                 )
                     .chain()
@@ -375,6 +377,10 @@ struct ResultsDetail;
 
 #[derive(Component)]
 struct ResultsBreakdown;
+
+/// What this machine's pirate put in the bank, and what's in it now.
+#[derive(Component)]
+struct ResultsBanked;
 
 /// Holds the results table's pirate rows, under its header.
 #[derive(Component)]
@@ -1230,6 +1236,8 @@ fn spawn_results(
                     hud::text(shown.lines.join("\n"), 15.0, hud::LABEL),
                     TextLayout::justify(Justify::Center),
                 ),
+                // Shown by `update_banked` once there's a payout to bank.
+                (ResultsBanked, hud::text("", 15.0, hud::GOLD), Node { display: Display::None, ..default() }),
                 (
                     stat_column(),
                     // `update_results_table` fills in the rows.
@@ -1274,6 +1282,36 @@ fn update_results(
     let lines = shown.lines.join("\n");
     if breakdown.0 != lines {
         breakdown.0 = lines;
+    }
+}
+
+/// Says what this machine's pirate banked from the run and the new total of
+/// the bank it went into, solo or multiplayer, once their payout is in. Only
+/// the windowed game keeps a bank.
+fn update_banked(
+    mode: Res<NetMode>,
+    progression: Option<Res<Progression>>,
+    local: Query<&Player, With<LocalPlayer>>,
+    banked: Option<Single<(&mut Text, &mut Node), With<ResultsBanked>>>,
+) {
+    let (Some(progression), Some(banked)) = (progression, banked) else { return };
+    let track = Track::of(&mode);
+    let progress = progression.get(track);
+    let (mut text, mut node) = banked.into_inner();
+    let payout = local.single().map_or(0, |player| player.payout);
+    let content = if payout > 0 {
+        let total = u32::try_from(progress.credits).unwrap_or(u32::MAX);
+        let bank = track.name().to_lowercase();
+        format!("Banked {}  -  {} in the {bank} bank", hud::credits(payout), hud::credits(total))
+    } else {
+        String::new()
+    };
+    let display = if content.is_empty() { Display::None } else { Display::Flex };
+    if text.0 != content {
+        text.0 = content;
+    }
+    if node.display != display {
+        node.display = display;
     }
 }
 

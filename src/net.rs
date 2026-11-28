@@ -21,6 +21,7 @@ use crate::drops::EnemyDrop;
 use crate::enemies::EnemyLook;
 use crate::guns::Arsenal;
 use crate::loot::LootKind;
+use crate::skills::SkillRanks;
 use crate::mission::MissionStatus;
 use crate::perks::{PerkPickup, Perks};
 use crate::player::{Aim, Dash, Player, Walking};
@@ -371,6 +372,7 @@ impl Plugin for NetPlugin {
             .replicate::<Link>()
             .replicate::<Roster>()
             .replicate::<Boons>()
+            .replicate::<SkillRanks>()
             .replicate::<Vault>()
             .replicate::<Looting>()
             .replicate::<Challenge>()

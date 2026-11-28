@@ -7,6 +7,7 @@ mod boss;
 mod boss_view;
 mod breach;
 mod breach_hud;
+mod bubble_view;
 mod challenge;
 mod challenge_hud;
 mod class;
@@ -28,6 +29,7 @@ mod perks;
 mod player;
 mod room;
 mod settings;
+mod skills;
 mod stats;
 mod vault;
 
@@ -201,7 +203,9 @@ impl Plugin for ViewPlugins {
                 boss_view::BossViewPlugin,
                 mine_view::MineViewPlugin,
                 ring_view::RingViewPlugin,
+                skills::ProgressPlugin,
                 arc_view::ArcViewPlugin,
+                bubble_view::BubbleViewPlugin,
             ),
         ));
     }

@@ -346,7 +346,7 @@ fn spawn_player(commands: &mut Commands, owner: u64, loadout: &Loadout, slot: u8
         Aim { dir: Vec2::X, target: pos + Vec2::X * 32.0 },
         Arsenal::new(&loadout.guns),
         Ability::default(),
-        Boons::default(),
+        (Boons::default(), loadout.skills.clone()),
         Perks::default(),
         (Controls::default(), Looting::default(), Rewards::default()),
         Transform::from_translation(pos.extend(10.0)),

@@ -360,7 +360,7 @@ impl Enemy {
         self.kind.stats().speed * frenzy
     }
 
-    fn look(&self) -> EnemyLook {
+    pub(crate) fn look(&self) -> EnemyLook {
         EnemyLook {
             kind: self.kind,
             state: self.state,

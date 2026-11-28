@@ -4,11 +4,13 @@ use bevy_replicon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::abilities::{RICOCHET_DAMAGE, RICOCHET_REACH, RICOCHET_TARGETS};
-use crate::class::{Boons, RIOT_POINTS, RIOT_THICKNESS, RiotShield};
+use crate::class::{Boons, RIOT_COLOR, RIOT_POINTS, RIOT_THICKNESS, RiotShield};
 use crate::guns::GunKind;
 use crate::net::{LocalPlayer, authority};
 use crate::perks::PerkKind;
+use crate::player::Player;
 use crate::room::RoomGrid;
+use crate::skills::{ReflectStats, SkillRanks};
 use crate::{GameState, Level, PIXEL_SCALE, Rng};
 
 pub struct CombatPlugin;
@@ -69,6 +71,13 @@ pub struct Health {
     /// Shrugs off every hit while set, of every sort: a Vault Prism's aegis,
     /// kept in step with its phase.
     pub negating: bool,
+    /// What's left of a bastion bubble thrown around this pirate by a
+    /// Bulwark: soaks up damage before the shield and hull do, and pops at 0.
+    pub bubble: f32,
+    /// What the bubble soaked when it went up, to show how worn it is.
+    pub bubble_max: f32,
+    /// Seconds left before the bubble fades, popped or not.
+    pub bubble_left: f32,
     /// Grace period granted after each hit.
     grace: f32,
     /// All the shield and hull lost to hits so far: a pirate's damage taken.
@@ -92,6 +101,9 @@ impl Health {
             invulnerable: 0.0,
             warded: 0.0,
             negating: false,
+            bubble: 0.0,
+            bubble_max: 0.0,
+            bubble_left: 0.0,
             grace,
             taken: 0.0,
         }
@@ -105,6 +117,25 @@ impl Health {
 
     pub fn is_dead(&self) -> bool {
         self.current <= 0.0
+    }
+
+    /// Puts a bastion bubble up around them, soaking `strength` damage for
+    /// `life` seconds, unless the one already up is stronger. Says whether it
+    /// went up.
+    pub fn give_bubble(&mut self, strength: f32, life: f32) -> bool {
+        if self.is_dead() || self.bubble >= strength {
+            return false;
+        }
+        self.bubble = strength;
+        self.bubble_max = strength;
+        self.bubble_left = life;
+        true
+    }
+
+    fn pop_bubble(&mut self) {
+        self.bubble = 0.0;
+        self.bubble_max = 0.0;
+        self.bubble_left = 0.0;
     }
 
     /// Restores hull, up to the max. The dead stay dead.
@@ -137,6 +168,22 @@ impl Health {
             // Shrugged off, but still flashes, so the view can show it landed.
             self.flash = 0.12;
             return None;
+        }
+        // A bastion bubble soaks it up first. Wholly soaked, the hit still
+        // lands, but costs nothing.
+        let mut damage = damage;
+        if self.bubble > 0.0 {
+            let soaked = damage.min(self.bubble);
+            self.bubble -= soaked;
+            damage -= soaked;
+            if self.bubble <= 0.0 {
+                self.pop_bubble();
+            }
+            if damage <= 0.0 {
+                self.flash = 0.12;
+                self.shield_hit = true;
+                return Some(0.0);
+            }
         }
         let dealt = damage.min(self.shield + self.current);
         let absorbed = damage.min(self.shield);
@@ -171,6 +218,24 @@ const REFLECT_RANGE: f32 = 260.0;
 /// someone on the other side is within this many radians of that line: then
 /// it's nudged onto the nearest of them.
 const REFLECT_AIM: f32 = 25.0 * std::f32::consts::PI / 180.0;
+/// A shot a Bulwark's mirror plate sends wide flies off up to this many
+/// radians either side of straight back, seeking no one.
+const PLATE_SCATTER: f32 = 50.0 * std::f32::consts::PI / 180.0;
+
+/// Host only: a shot a Bulwark's mirror plate threw back, and whose riot
+/// shield it was, by `Player::owner`. It passes through that shield, or it
+/// would stop dead on the plate it just left.
+#[derive(Component, Clone, Copy)]
+struct Deflected(u64);
+
+/// A raised riot shield whose Bulwark has the mirror plate: which way it
+/// faces, and what the shots it throws back keep.
+#[derive(Clone, Copy)]
+struct MirrorPlate {
+    owner: u64,
+    facing: Vec2,
+    stats: ReflectStats,
+}
 
 /// Knockback velocity applied by the owner's movement code, decays over time.
 #[derive(Component, Default)]
@@ -548,6 +613,12 @@ fn tick_health(time: Res<Time>, mut health: Query<(&mut Health, Option<&Boons>)>
         if h.warded > 0.0 {
             h.warded = (h.warded - dt).max(0.0);
         }
+        if h.bubble_left > 0.0 {
+            h.bubble_left = (h.bubble_left - dt).max(0.0);
+            if h.bubble_left <= 0.0 || h.is_dead() {
+                h.pop_bubble();
+            }
+        }
         h.bypass_change_detection().since_hit += dt;
         // Overclocked or in a hacked Conductor's field, the shield starts back
         // sooner and fills faster.
@@ -568,28 +639,48 @@ fn move_projectiles(
     time: Res<Time>,
     grid: Res<RoomGrid>,
     mut rng: ResMut<Rng>,
-    mut projectiles: Query<(Entity, &mut Projectile, &ProjectileLook, &mut Transform, Option<&SentryShot>)>,
+    mut projectiles: Query<(Entity, &mut Projectile, &ProjectileLook, &mut Transform, Option<&SentryShot>, Option<&Deflected>)>,
     targets: ShotTargets,
     mut victims: Query<(&mut Health, Option<&mut Knockback>)>,
     riot_shields: Query<(&RiotShield, &Transform), Without<Projectile>>,
+    bulwarks: Query<(&Player, &SkillRanks)>,
     mut crew_hits: MessageWriter<CrewHit>,
     mut sentry_hits: MessageWriter<SentryHit>,
 ) {
     // Sub-step so fast shots can't tunnel through walls or targets in one frame.
     const MAX_STEP: f32 = 4.0;
     let shields = shield_outlines(&riot_shields);
-    let blocked = |pos: Vec2| hits_shield(&shields, pos);
+    // Whose each shield is, and its mirror plate if they have one, in the
+    // same order as `shields`.
+    let holders: Vec<(u64, Option<MirrorPlate>)> = riot_shields
+        .iter()
+        .map(|(shield, _)| {
+            let ranks = bulwarks.iter().find(|(p, _)| p.owner == shield.owner).map(|(_, r)| r);
+            let plate = ranks.and_then(SkillRanks::reflect).map(|stats| MirrorPlate { owner: shield.owner, facing: shield.facing, stats });
+            (shield.owner, plate)
+        })
+        .collect();
 
-    'projectiles: for (entity, mut projectile, look, mut transform, sentry) in &mut projectiles {
+    'projectiles: for (entity, mut projectile, look, mut transform, sentry, deflected) in &mut projectiles {
         let travel = projectile.velocity * time.delta_secs();
         let steps = (travel.length() / MAX_STEP).ceil().max(1.0);
         for _ in 0..steps as u32 {
             transform.translation += (travel / steps).extend(0.0);
             let pos = transform.translation.truncate();
 
-            // A Bulwark's riot shield stops everything, whoever fired it.
-            if grid.is_solid_at(pos) || blocked(pos) {
-                fx(&mut commands, FxKind::Spark, pos, 0.0, projectile.color);
+            // A Bulwark's riot shield stops everything, whoever fired it,
+            // except a shot leaving the mirror plate that threw it back.
+            let struck = (0..shields.len()).find(|&i| deflected.is_none_or(|d| d.0 != holders[i].0) && touches_shield(&shields[i], pos));
+            if grid.is_solid_at(pos) || struck.is_some() {
+                // The station's shots that meet a mirror plate head on are
+                // thrown back as its Bulwark's own.
+                let plate = struck.and_then(|i| holders[i].1).filter(|plate| {
+                    projectile.team == Team::Enemy && projectile.velocity.dot(plate.facing) < 0.0 && !grid.is_solid_at(pos)
+                });
+                if let Some(plate) = plate {
+                    throw_back(&mut commands, &mut rng, &projectile, plate, pos, &targets, &victims, &grid);
+                }
+                fx(&mut commands, FxKind::Spark, pos, 0.0, if plate.is_some() { RIOT_COLOR } else { projectile.color });
                 commands.entity(entity).despawn();
                 continue 'projectiles;
             }
@@ -607,7 +698,8 @@ fn move_projectiles(
                 }
                 // A mirror sends it back at whoever fired it.
                 if let Some(mirror) = reflector.filter(|r| r.active) {
-                    reflect_shot(&mut commands, &projectile, *team, mirror.color, pos, &targets, &victims, &grid);
+                    let dir = reflect_dir(&grid, pos, -projectile.velocity, foes(*team, &targets, &victims).into_iter());
+                    reflect_shot(&mut commands, &projectile, *team, None, mirror.color, REFLECT_DAMAGE, dir, pos);
                     fx(&mut commands, FxKind::Spark, pos, 0.0, mirror.color);
                     commands.entity(entity).despawn();
                     continue 'projectiles;
@@ -667,42 +759,74 @@ fn reflect_dir(grid: &RoomGrid, pos: Vec2, back: Vec2, crew: impl Iterator<Item 
     nearest(pos, near).map_or(back, |at| (at - pos).normalize_or(back))
 }
 
-/// Sends a shot that just reached a `Reflector` on `side` at `pos` back the
-/// way it came, as a fresh shot of `side`'s own: weaker, in `color`, nudged
-/// onto someone on the other side near its line (see `reflect_dir`).
-#[allow(clippy::too_many_arguments)]
-fn reflect_shot(
-    commands: &mut Commands,
-    shot: &Projectile,
-    side: Team,
-    color: Color,
-    pos: Vec2,
-    targets: &ShotTargets,
-    victims: &Query<(&mut Health, Option<&mut Knockback>)>,
-    grid: &RoomGrid,
-) {
-    let crew = targets
+/// Where everyone still standing who isn't on `side` is: who a shot
+/// reflected for `side` can seek.
+fn foes(side: Team, targets: &ShotTargets, victims: &Query<(&mut Health, Option<&mut Knockback>)>) -> Vec<Vec2> {
+    targets
         .iter()
         .filter(|(e, team, ..)| **team != side && victims.get(*e).is_ok_and(|(h, _)| !h.is_dead()))
-        .map(|(_, _, _, t, _)| t.translation.truncate());
-    let dir = reflect_dir(grid, pos, -shot.velocity, crew);
+        .map(|(_, _, _, t, _)| t.translation.truncate())
+        .collect()
+}
+
+/// Sends a shot that was just reflected at `pos` off along `dir`, as a fresh
+/// shot of `side`'s own, credited to `owner` if a pirate's: `share` as hard,
+/// in `color`, and drawn as that side's bolt.
+#[allow(clippy::too_many_arguments)]
+fn reflect_shot<'a>(
+    commands: &'a mut Commands,
+    shot: &Projectile,
+    side: Team,
+    owner: Option<u64>,
+    color: Color,
+    share: f32,
+    dir: Vec2,
+    pos: Vec2,
+) -> EntityCommands<'a> {
+    let look = if side == Team::Player { ProjectileLook::CyanBolt } else { ProjectileLook::EnemyBolt };
     spawn_projectile(
         commands,
         Projectile {
             team: side,
-            owner: None,
+            owner,
             velocity: dir * shot.velocity.length(),
             remaining: REFLECT_RANGE,
-            damage: shot.damage * REFLECT_DAMAGE,
-            knockback: shot.knockback * REFLECT_DAMAGE,
+            damage: shot.damage * share,
+            knockback: shot.knockback * share,
             pierce: false,
             color,
             hits: Vec::new(),
             ricochet: 0.0,
         },
-        ProjectileLook::EnemyBolt,
+        look,
         pos,
-    );
+    )
+}
+
+/// Throws a station shot that just met a Bulwark's mirror `plate` at `pos`
+/// back as the Bulwark's own, weaker. Mostly it seeks a guard near its line,
+/// as a Vault Prism's mirror does (see `reflect_dir`); the plate's `miss`
+/// share of the time it goes wide instead, within `PLATE_SCATTER` of straight
+/// back. Either way it leaves off the shield's face, never through it.
+#[allow(clippy::too_many_arguments)]
+fn throw_back(
+    commands: &mut Commands,
+    rng: &mut Rng,
+    shot: &Projectile,
+    plate: MirrorPlate,
+    pos: Vec2,
+    targets: &ShotTargets,
+    victims: &Query<(&mut Health, Option<&mut Knockback>)>,
+    grid: &RoomGrid,
+) {
+    let back = (-shot.velocity).normalize_or(plate.facing);
+    let dir = if rng.unit() < plate.stats.miss {
+        back.rotate(Vec2::from_angle(rng.signed() * PLATE_SCATTER))
+    } else {
+        reflect_dir(grid, pos, back, foes(Team::Player, targets, victims).into_iter())
+    };
+    let dir = if dir.dot(plate.facing) < 0.0 { dir.reflect(plate.facing) } else { dir };
+    reflect_shot(commands, shot, Team::Player, Some(plate.owner), RIOT_COLOR, plate.stats.damage, dir, pos).insert(Deflected(plate.owner));
 }
 
 /// Every riot shield's curve, to test shots against.
@@ -712,7 +836,12 @@ pub(crate) fn shield_outlines<F: bevy::ecs::query::QueryFilter>(riot_shields: &Q
 
 /// Whether a shot at `pos` is touching any of the shields.
 pub(crate) fn hits_shield(shields: &[[Vec2; RIOT_POINTS]], pos: Vec2) -> bool {
-    shields.iter().flat_map(|outline| outline.windows(2)).any(|pair| {
+    shields.iter().any(|outline| touches_shield(outline, pos))
+}
+
+/// Whether a shot at `pos` is touching the shield with this curve.
+fn touches_shield(outline: &[Vec2; RIOT_POINTS], pos: Vec2) -> bool {
+    outline.windows(2).any(|pair| {
         let (a, b) = (pair[0], pair[1]);
         let t = ((pos - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
         pos.distance(a + (b - a) * t) <= RIOT_THICKNESS
@@ -1065,7 +1194,6 @@ mod tests {
     use super::*;
     use crate::GamePlugins;
     use crate::net::{NetMode, StartSession};
-    use crate::player::Player;
     use crate::room::NextSeed;
 
     #[test]
@@ -1132,9 +1260,24 @@ mod tests {
     }
 
     #[test]
+    fn a_bubble_soaks_harm_first_then_pops() {
+        let mut health = Health::new(100.0, 0.0).with_shield(10.0);
+        assert!(health.give_bubble(25.0, 2.0));
+        assert!(!health.give_bubble(20.0, 5.0), "a weaker one doesn't replace it");
+        assert_eq!(health.jolt(10.0), Some(0.0), "wholly soaked");
+        assert_eq!((health.bubble, health.bubble_max, health.shield, health.taken), (15.0, 25.0, 10.0, 0.0));
+        assert_eq!(health.jolt(20.0), Some(5.0), "the rest goes through");
+        assert_eq!((health.bubble, health.bubble_max, health.bubble_left, health.shield), (0.0, 0.0, 0.0, 5.0), "popped");
+
+        let mut dead = Health::new(100.0, 0.0);
+        dead.current = 0.0;
+        assert!(!dead.give_bubble(25.0, 2.0), "the dead get none");
+    }
+
+    #[test]
     fn shields_block_lines_through_them() {
         // A shield held facing +x, its curve running up and down through x = 10.
-        let shield = RiotShield { owner: 0, left: 1.0, facing: Vec2::X };
+        let shield = RiotShield { owner: 0, left: 1.0, facing: Vec2::X, siphoning: false };
         let shields = [shield.outline(Vec2::new(10.0, 0.0))];
         assert!(shield_between(&shields, Vec2::new(40.0, 0.0), Vec2::ZERO), "straight through");
         assert!(shield_between(&shields, Vec2::new(40.0, 5.0), Vec2::new(-5.0, -5.0)), "slanting through");

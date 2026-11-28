@@ -11,6 +11,17 @@
 //! sometimes heal whoever landed them, the Bulwark's presence makes
 //! the crew around them hit harder, and the Hacker jams the guards and bosses around them
 //! so their attacks sometimes miss.
+//!
+//! The Bulwark's skill tree (see `skills`) builds on the riot shield: a mirror
+//! plate throws the station's shots back (see `combat`), a charge siphon lets
+//! the raised shield drink any Conductor's field to run longer, and a bastion
+//! throws a bubble that soaks up harm around the crewmates nearby as the
+//! shield goes up.
+//!
+//! The Hacker's tree widens their abilities from the first rank: a wide net
+//! hacks the guards further from the crosshair, and a deep freeze makes a
+//! blackout last longer and burn every guard it holds, a pulse at a time, the
+//! damage and kills to the Hacker's name.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -25,12 +36,13 @@ use crate::abilities::{Active, LIFESTEAL_CHANCE, LIFESTEAL_SHARE, Passive, RICOC
 use crate::boss::Keeper;
 use crate::challenge::Rewards;
 use crate::combat::{CrewHit, Fade, FxKind, Health, Hurtbox, Knockback, Noise, Projectile, ProjectileLook, SentryShot, Shake, Team, fx, spawn_projectile};
-use crate::enemies::{ARC_CHARGE, EMPOWERED_COLOR, Enemy, WAR_CRY_POWER};
+use crate::enemies::{ARC_CHARGE, ARC_RADIUS, EMPOWERED_COLOR, Enemy, WAR_CRY_POWER};
 use crate::guns::{GunKind, muzzle};
 use crate::hud::{self, HudSlot, Meter};
 use crate::mission::Alarm;
 use crate::net::{LocalId, LocalPlayer, authority};
 use crate::settings::config_file;
+use crate::skills::{BlackoutStats, SkillRanks};
 use crate::player::{Aim, Controls, HackAiming, LocalAim, MAX_SHIELD, PirateStatus, Player, move_players};
 use crate::ring_view::{AuraRing, RING_AT};
 use crate::room::RoomGrid;
@@ -111,14 +123,22 @@ pub const RIOT_THICKNESS: f32 = 3.0;
 pub const RIOT_COLOR: Color = Color::srgb(0.45, 0.85, 1.0);
 /// What it burns down to as its time runs out.
 const RIOT_SPENT: Color = Color::srgb(1.0, 0.3, 0.2);
+/// Seconds between the arcs shown while a riot shield drinks a Conductor's
+/// field: often enough to read as a steady draw, without an effect a frame.
+const SIPHON_FX_GAP: f32 = 0.3;
 
 const HACK_COOLDOWN: f32 = 30.0;
 /// How far away a Hacker can reach a guard.
 const HACK_RANGE: f32 = 140.0;
-/// Guards this close to the crosshair are all hacked.
-const HACK_RADIUS: f32 = 40.0;
-/// Seconds a blackout freezes every guard on the deck, reinforcements included.
+/// Guards this close to the crosshair are all hacked; a wide net reaches
+/// further (see `SkillRanks::hack_radius`).
+pub const HACK_RADIUS: f32 = 40.0;
+/// Seconds a blackout freezes every guard on the deck, reinforcements
+/// included; a deep freeze holds them longer (see `SkillRanks::blackout`).
 pub const BLACKOUT_LIFE: f32 = 4.0;
+/// Seconds between the pulses of a deep freeze's burn: steady enough to read
+/// as a burn, without a hit and an effect on every guard every frame.
+const BURN_PULSE: f32 = 0.25;
 const BLACKOUT_COOLDOWN: f32 = 40.0;
 const BLACKOUT_COLOR: Color = Color::srgb(0.55, 0.85, 1.0);
 pub const HACK_COLOR: Color = Color::srgb(0.45, 1.0, 0.55);
@@ -164,7 +184,7 @@ impl Plugin for ClassPlugin {
             .init_resource::<Loadouts>()
             .init_resource::<CrewNames>()
             .init_resource::<Blackout>()
-            .add_systems(OnExit(GameState::Playing), |mut blackout: ResMut<Blackout>| blackout.0 = 0.0)
+            .add_systems(OnExit(GameState::Playing), |mut blackout: ResMut<Blackout>| *blackout = Blackout::default())
             .add_systems(
                 Update,
                 (
@@ -325,6 +345,16 @@ impl Active {
             },
         })
     }
+
+    /// `stats`, for a pirate with `ranks` in their class's tree: a deep freeze
+    /// makes a blackout last longer.
+    pub fn stats_with(self, ranks: &SkillRanks) -> Option<AbilityStats> {
+        let mut stats = self.stats()?;
+        if self == Self::Blackout {
+            stats.life = ranks.blackout().life;
+        }
+        Some(stats)
+    }
 }
 
 /// A class, its picks of passive and active ability, and the guns it carries
@@ -338,6 +368,10 @@ pub struct Loadout {
     pub guns: Vec<GunKind>,
     /// The display name its player chose; empty for none (see `crew_label`).
     pub name: String,
+    /// The ranks bought in its class's skill tree. Not saved with the
+    /// loadout: filled in from this machine's `Progress`.
+    #[serde(default)]
+    pub skills: SkillRanks,
 }
 
 /// How long a display name can be.
@@ -376,6 +410,7 @@ impl Loadout {
             active: class.actives().next(),
             guns: DEFAULT.to_vec(),
             name: String::new(),
+            skills: SkillRanks::default(),
         };
         loadout.guns.truncate(loadout.slots());
         loadout
@@ -429,6 +464,7 @@ impl Loadout {
     /// clean name.
     pub fn sanitized(mut self) -> Self {
         self.name = clean_name(&self.name);
+        self.skills = self.skills.sanitized(self.class);
         if self.passive.class() != self.class {
             self.passive = Self::default_passive(self.class);
         }
@@ -582,6 +618,9 @@ pub fn effects(health: &Health, boons: &Boons) -> Vec<(String, Color)> {
     if health.warded > 0.0 && !health.is_dead() {
         effects.push((format!("WARDED {:.0}s", health.warded.ceil()), MEDIC_COLOR));
     }
+    if health.bubble > 0.0 && !health.is_dead() {
+        effects.push((format!("BUBBLE {:.0}", health.bubble.ceil()), RIOT_COLOR));
+    }
     if boons.healing {
         effects.push(("HEALING".into(), MEDIC_COLOR));
     }
@@ -641,22 +680,28 @@ pub struct Ability {
     pub active: f32,
     /// A Bulwark's riot shield charge, in seconds of shield.
     pub charge: f32,
+    /// Seconds before raising a Bulwark's riot shield throws a bastion again.
+    /// Sped up by overclock like `cooldown`.
+    pub bastion: f32,
 }
 
 impl Default for Ability {
     fn default() -> Self {
-        Self { cooldown: 0.0, active: 0.0, charge: RIOT_LIFE }
+        Self { cooldown: 0.0, active: 0.0, charge: RIOT_LIFE, bastion: 0.0 }
     }
 }
 
 /// A Bulwark's riot shield, held out in front of them wherever they aim. Stops
-/// every shot, from either side, until it times out.
+/// every shot, from either side, until it times out; with a mirror plate it
+/// throws the station's back (see `combat`).
 #[derive(Component, Serialize, Deserialize, Clone)]
 pub struct RiotShield {
     pub owner: u64,
     pub left: f32,
     /// Which way it faces: the Bulwark's aim.
     pub facing: Vec2,
+    /// Drinking a Conductor's field through a charge siphon right now.
+    pub siphoning: bool,
 }
 
 impl RiotShield {
@@ -674,10 +719,35 @@ fn riot_curve() -> [Vec2; RIOT_POINTS] {
     })
 }
 
-/// Host-side: seconds left on a Hacker's blackout. Every guard on the deck,
-/// even those arriving after it started, stays frozen until it runs out.
+/// Host-side: the blackout running, if any. Every guard on the deck but the
+/// crew's, even those arriving after it started, stays frozen until it runs
+/// out, and with a deep freeze burns while it lasts (see `run_blackout`).
 #[derive(Resource, Default)]
-struct Blackout(f32);
+struct Blackout {
+    /// Seconds left; none is running at zero.
+    left: f32,
+    /// Damage a second it deals each guard it freezes; 0 for no burn.
+    dps: f32,
+    /// `Player::owner` of the Hacker who cast it last, credited with the burn's
+    /// damage and kills.
+    owner: u64,
+    /// Seconds since the burn last pulsed.
+    since_pulse: f32,
+}
+
+impl Blackout {
+    /// A Hacker with `stats` casts one. Cast while another runs, it keeps the
+    /// longer time and the stronger burn, and the burn goes to the new caster's
+    /// name.
+    fn cast(&mut self, owner: u64, stats: BlackoutStats) {
+        if self.left <= 0.0 {
+            *self = Self::default();
+        }
+        self.left = self.left.max(stats.life);
+        self.dps = self.dps.max(stats.dps);
+        self.owner = owner;
+    }
+}
 
 /// The ring around a Hacker's crosshair while they aim a hack: who a click
 /// would hack.
@@ -803,7 +873,7 @@ fn use_abilities(
     time: Res<Time>,
     grid: Res<RoomGrid>,
     mut blackout: ResMut<Blackout>,
-    mut players: Query<(&Player, &mut Health, &Controls, &Transform, &Aim, &mut Ability, &Boons)>,
+    mut players: Query<(&Player, &mut Health, &Controls, &Transform, &Aim, &mut Ability, &Boons, &SkillRanks)>,
     sentries: Query<(Entity, &Sentry, &Transform), Without<Player>>,
     riot_shields: Query<(Entity, &RiotShield)>,
     mines: Query<(Entity, &LeechMine, &PlantedAt)>,
@@ -812,7 +882,10 @@ fn use_abilities(
     let dt = time.delta_secs();
     // Where Doctors raised a ward this frame; the crew around them is warded below.
     let mut wards = Vec::new();
-    for (player, health, controls, transform, aim, mut ability, boons) in &mut players {
+    // Which Bulwarks threw a bastion this frame, from where and how strong;
+    // the crewmates around them are bubbled below.
+    let mut bastions = Vec::new();
+    for (player, health, controls, transform, aim, mut ability, boons, ranks) in &mut players {
         let health = &*health;
         // Overclock speeds up the recharge, not the effect.
         let rate = boons.cooldown_rate();
@@ -820,11 +893,14 @@ fn use_abilities(
         if ability.cooldown > 0.0 {
             ability.cooldown = (ability.cooldown - dt * rate).max(0.0);
         }
+        if ability.bastion > 0.0 {
+            ability.bastion = (ability.bastion - dt * rate).max(0.0);
+        }
         if ability.active > 0.0 {
             ability.active = (ability.active - dt).max(0.0);
         }
         let Some(active) = player.active else { continue };
-        let Some(stats) = active.stats() else { continue };
+        let Some(stats) = active.stats_with(ranks) else { continue };
         let pos = transform.translation.truncate();
 
         // The riot shield toggles, running on its charge rather than a cooldown.
@@ -842,10 +918,15 @@ fn use_abilities(
                     commands.entity(entity).despawn();
                 }
                 None if ability.charge >= RIOT_MIN_CHARGE => {
-                    let shield = RiotShield { owner: player.owner, left: ability.charge, facing: aim.dir };
+                    let shield = RiotShield { owner: player.owner, left: ability.charge, facing: aim.dir, siphoning: false };
                     let transform = riot_transform(pos, aim.dir);
                     fx(&mut commands, FxKind::Burst, transform.translation.truncate(), 0.0, RIOT_COLOR);
                     commands.spawn((Level, Replicated, shield, transform));
+                    if let Some(bastion) = ranks.bastion()
+                        && ability.bastion <= 0.0
+                    {
+                        bastions.push((player.owner, pos, bastion));
+                    }
                 }
                 None => fx(&mut commands, FxKind::Spark, pos + aim.dir * RIOT_REACH, 0.0, RIOT_SPENT),
             }
@@ -933,14 +1014,16 @@ fn use_abilities(
                 fx(&mut commands, FxKind::Burst, spot, 0.0, SENTRY_COLOR);
             }
             Active::Hack => {
-                // Every guard around the crosshair that the Hacker can reach and see.
+                // Every guard around the crosshair, as far as their wide net
+                // reaches, that the Hacker can reach and see.
+                let radius = ranks.hack_radius();
                 let mut hacked = 0;
                 for (mut enemy, t, h) in &mut enemies {
                     let at = t.translation.truncate();
                     let reached = !enemy.is_hacked()
                         && !h.is_dead()
                         && at.distance(pos) <= HACK_RANGE
-                        && at.distance(aim.target) <= HACK_RADIUS
+                        && at.distance(aim.target) <= radius
                         && grid.line_of_sight(pos, at);
                     if reached {
                         enemy.hack();
@@ -956,7 +1039,7 @@ fn use_abilities(
                 }
             }
             Active::Blackout => {
-                blackout.0 = BLACKOUT_LIFE;
+                blackout.cast(player.owner, ranks.blackout());
                 fx(&mut commands, FxKind::Burst, pos, 0.0, BLACKOUT_COLOR);
                 for (_, t, h) in &enemies {
                     if !h.is_dead() {
@@ -966,20 +1049,44 @@ fn use_abilities(
             }
         }
         ability.cooldown = stats.cooldown;
+        // Ranked, so a deep freeze's longer blackout shows its whole time.
         ability.active = stats.life;
     }
 
-    if wards.is_empty() {
+    if wards.is_empty() && bastions.is_empty() {
         return;
     }
+    // How many crewmates each bastion bubbled: one that reached nobody isn't spent.
+    let mut bubbled = vec![0; bastions.len()];
     for (player, mut health, _, transform, ..) in &mut players {
+        if !can_act(player, &health) {
+            continue;
+        }
         let pos = transform.translation.truncate();
         let covered = wards
             .iter()
             .any(|&at| at.distance(pos) <= WARD_RADIUS && grid.line_of_sight(at, pos));
-        if covered && can_act(player, &health) {
+        if covered {
             health.warded = WARD_LIFE;
             fx(&mut commands, FxKind::Burst, pos, 0.0, MEDIC_COLOR);
+        }
+        // A bastion bubbles everyone near its Bulwark but the Bulwark, who has
+        // the shield. Only marked changed if a bubble went up, so a crewmate
+        // with a stronger one isn't resent for nothing.
+        for (i, &(owner, at, stats)) in bastions.iter().enumerate() {
+            let reached = owner != player.owner && at.distance(pos) <= stats.radius && grid.line_of_sight(at, pos);
+            if reached && health.bypass_change_detection().give_bubble(stats.strength, stats.life) {
+                health.set_changed();
+                bubbled[i] += 1;
+                fx(&mut commands, FxKind::Burst, pos, 0.0, RIOT_COLOR);
+            }
+        }
+    }
+    for (player, _, _, _, _, mut ability, ..) in &mut players {
+        if let Some(i) = bastions.iter().position(|(owner, ..)| *owner == player.owner)
+            && bubbled[i] > 0
+        {
+            ability.bastion = bastions[i].2.cooldown;
         }
     }
 }
@@ -1089,23 +1196,48 @@ fn riot_transform(pos: Vec2, facing: Vec2) -> Transform {
 }
 
 /// Keeps each riot shield in its Bulwark's hands, draining their charge, until
-/// it runs dry or they fall or leave.
+/// it runs dry or they fall or leave. A Bulwark with the charge siphon standing
+/// in a Conductor's field, the station's or a hacked one's, on the same terms
+/// as its jolts (see `enemies`), wins charge back while the shield is up: from
+/// the fifth rank it holds steady there, past it it fills.
 fn carry_riot_shields(
     mut commands: Commands,
     time: Res<Time>,
-    mut players: Query<(&Player, &Health, &Transform, &Aim, &mut Ability)>,
+    grid: Res<RoomGrid>,
+    mut players: Query<(&Player, &Health, &Transform, &Aim, &mut Ability, &SkillRanks)>,
     mut shields: Query<(Entity, &mut RiotShield, &mut Transform), Without<Player>>,
+    conductors: Query<(&Enemy, &Transform), (Without<Player>, Without<RiotShield>)>,
 ) {
+    let dt = time.delta_secs();
+    let fields: Vec<Vec2> = conductors
+        .iter()
+        .filter(|(enemy, _)| enemy.look().arcing())
+        .map(|(_, transform)| transform.translation.truncate())
+        .collect();
+    // Whether this frame crosses into the next `SIPHON_FX_GAP`: time to show
+    // each siphoning shield's arc again.
+    let now = time.elapsed_secs();
+    let show_arc = (now / SIPHON_FX_GAP).floor() != ((now - dt) / SIPHON_FX_GAP).floor();
     for (entity, mut shield, mut transform) in &mut shields {
         let holder = players
             .iter_mut()
             .find(|(p, h, ..)| p.owner == shield.owner && can_act(p, h));
-        let Some((_, _, holder, aim, mut ability)) = holder else {
+        let Some((_, _, holder, aim, mut ability, ranks)) = holder else {
             commands.entity(entity).despawn();
             continue;
         };
-        ability.charge = (ability.charge - time.delta_secs()).max(0.0);
+        let at = holder.translation.truncate();
+        // The nearest field the Bulwark stands in, if they can drink it.
+        let siphon = ranks.siphon().and_then(|rate| {
+            let fields = fields.iter().copied().filter(|f| f.distance(at) <= ARC_RADIUS && grid.line_of_sight(*f, at));
+            fields.min_by(|a, b| a.distance(at).total_cmp(&b.distance(at))).map(|from| (rate, from))
+        });
+        let gain = siphon.map_or(0.0, |(rate, _)| rate * dt);
+        ability.charge = (ability.charge - dt + gain).clamp(0.0, RIOT_LIFE);
         shield.left = ability.charge;
+        if shield.siphoning != siphon.is_some() {
+            shield.siphoning = siphon.is_some();
+        }
         if ability.charge <= 0.0 {
             fx(&mut commands, FxKind::Burst, transform.translation.truncate(), 0.0, RIOT_SPENT);
             commands.entity(entity).despawn();
@@ -1114,25 +1246,57 @@ fn carry_riot_shields(
         if shield.facing != aim.dir {
             shield.facing = aim.dir;
         }
-        let held = riot_transform(holder.translation.truncate(), aim.dir);
+        let held = riot_transform(at, aim.dir);
         if *transform != held {
             *transform = held;
+        }
+        // The field's arc, drawn into the shield.
+        if let Some((_, from)) = siphon
+            && show_arc
+        {
+            fx(&mut commands, FxKind::Zap(held.translation.truncate()), from, 0.0, RIOT_COLOR);
         }
     }
 }
 
 /// Keeps every guard on the deck frozen while a blackout lasts, except those
-/// fighting for the crew.
-fn run_blackout(time: Res<Time>, mut blackout: ResMut<Blackout>, mut enemies: Query<&mut Enemy>) {
-    if blackout.0 <= 0.0 {
+/// fighting for the crew. A deep freeze's blackout also burns each living guard
+/// it holds, every `BURN_PULSE`, the damage and kills to its Hacker's name.
+fn run_blackout(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut blackout: ResMut<Blackout>,
+    mut crew_hits: MessageWriter<CrewHit>,
+    mut enemies: Query<(&mut Enemy, &mut Health, &Transform)>,
+) {
+    if blackout.left <= 0.0 {
         return;
     }
-    for mut enemy in &mut enemies {
-        if !enemy.is_hacked() {
-            enemy.stun(blackout.0);
+    let dt = time.delta_secs();
+    // Whether the burn pulses this frame. Without one, no guard's health is touched.
+    let mut pulse = false;
+    if blackout.dps > 0.0 {
+        blackout.since_pulse += dt;
+        if blackout.since_pulse >= BURN_PULSE {
+            blackout.since_pulse -= BURN_PULSE;
+            pulse = true;
         }
     }
-    blackout.0 = (blackout.0 - time.delta_secs()).max(0.0);
+    let (damage, owner) = (blackout.dps * BURN_PULSE, blackout.owner);
+    for (mut enemy, mut health, transform) in &mut enemies {
+        if enemy.is_hacked() {
+            continue;
+        }
+        enemy.stun(blackout.left);
+        if pulse
+            && !health.is_dead()
+            && let Some(dealt) = health.jolt(damage)
+        {
+            crew_hits.write(CrewHit { owner, dealt, killed: health.is_dead(), drains: false });
+            fx(&mut commands, FxKind::Spark, transform.translation.truncate(), 0.0, BLACKOUT_COLOR);
+        }
+    }
+    blackout.left = (blackout.left - dt).max(0.0);
 }
 
 /// A laser fired from `from` along `dir`.
@@ -1522,27 +1686,31 @@ fn spawn_hack_reticle(mut commands: Commands, assets: Res<AssetServer>) {
     commands.spawn((
         HackReticle::default(),
         Visibility::Hidden,
-        // Drawn at HACK_RADIUS, 1:1.
+        // Drawn at HACK_RADIUS, 1:1; scaled to a wide net's reach.
         Sprite { image: assets.load("sprites/fx/hack_ring.png"), color: HACK_COLOR, ..default() },
         Transform::from_xyz(0.0, 0.0, 49.0),
     ));
 }
 
 /// Rings a Hacker's crosshair while they're aiming a hack (after Q, until
-/// they click), brighter when the crosshair is within reach, then flashes it
-/// out where the hack went off.
+/// they click), as far round it as their hack reaches (a wide net's included,
+/// from their replicated ranks), brighter when the crosshair is within reach,
+/// then flashes it out where the hack went off.
+#[allow(clippy::type_complexity)]
 fn draw_hack_reticle(
     time: Res<Time>,
     state: Res<State<GameState>>,
     local_aim: Res<LocalAim>,
     aiming: Res<HackAiming>,
-    player: Option<Single<&Transform, (With<LocalPlayer>, With<Player>)>>,
+    player: Option<Single<(&Transform, Option<&SkillRanks>), (With<LocalPlayer>, With<Player>)>>,
     mut reticle: Single<(&mut HackReticle, &mut Visibility, &mut Sprite, &mut Transform), Without<Player>>,
     mut was_aiming: Local<bool>,
 ) {
     let (reticle, visibility, sprite, transform) = &mut *reticle;
     let playing = *state.get() == GameState::Playing;
-    let in_reach = player.is_some_and(|p| p.translation.truncate().distance(local_aim.target) <= HACK_RANGE + HACK_RADIUS);
+    let player = player.map(|p| (p.0.translation.truncate(), p.1.map_or(HACK_RADIUS, SkillRanks::hack_radius)));
+    let radius = player.map_or(HACK_RADIUS, |(_, radius)| radius);
+    let in_reach = player.is_some_and(|(at, _)| at.distance(local_aim.target) <= HACK_RANGE + radius);
     let peak = if in_reach { 0.42 } else { 0.12 };
     if aiming.0 {
         let pulse = 0.03 * (time.elapsed_secs() * 4.0).sin();
@@ -1550,6 +1718,9 @@ fn draw_hack_reticle(
         reticle.alpha = peak;
         sprite.color = HACK_COLOR.with_alpha(if in_reach { 0.32 + pulse } else { 0.1 });
         transform.translation = local_aim.target.extend(49.0);
+        // The sprite's ring is drawn at HACK_RADIUS.
+        let scale = radius / HACK_RADIUS;
+        transform.scale = Vec3::new(scale, scale, 1.0);
     } else if *was_aiming {
         // Let go (or called off): it fades where it was.
         reticle.left = HACK_FLASH;
@@ -1707,7 +1878,7 @@ fn spawn_ability_hud(mut commands: Commands, slots: Query<(Entity, &HudSlot)>) {
 fn update_ability_hud(
     local: Res<LocalId>,
     hack_aiming: Res<HackAiming>,
-    player: Option<Single<(&Player, &Ability, &Boons, &Transform), With<LocalPlayer>>>,
+    player: Option<Single<(&Player, &Ability, &Boons, &Transform, Option<&SkillRanks>), With<LocalPlayer>>>,
     sentries: Query<(&Sentry, &Transform), Without<LocalPlayer>>,
     riot_shields: Query<&RiotShield>,
     mut panel: Single<&mut Node, (With<AbilityPanel>, Without<AbilityFill>)>,
@@ -1724,7 +1895,7 @@ fn update_ability_hud(
         panel.display = display;
     }
     let (Some(player), Some(active)) = (player, active) else { return };
-    let (player, ability, boons, transform) = *player;
+    let (player, ability, boons, transform, ranks) = *player;
     let (name_text, name_color) = &mut *name;
     if name_text.0 != active.name() {
         name_text.0 = active.name().into();
@@ -1733,8 +1904,9 @@ fn update_ability_hud(
     let (fill, fill_node) = &mut *fill;
     let dim = Color::srgba(1.0, 1.0, 1.0, 0.6);
 
-    // A spare gun is carried, not used: nothing on Q, nothing to charge.
-    let Some(stats) = active.stats() else {
+    // A spare gun is carried, not used: nothing on Q, nothing to charge. The
+    // stats are ranked, so a deep freeze's longer blackout fills the bar right.
+    let Some(stats) = active.stats_with(ranks.unwrap_or(&SkillRanks::default())) else {
         name_color.set_if_neq(TextColor(player.class.color()));
         let content = "4TH GUN SLOT";
         if text.0 != content {
@@ -1814,8 +1986,11 @@ mod tests {
     use bevy::time::TimeUpdateStrategy;
 
     use super::*;
+    use crate::combat::Fx;
+    use crate::deckgen::{COLS, ROWS};
     use crate::enemies::{EnemyKind, EnemyLook, spawn_enemy, spawn_summoned};
-    use crate::net::{HOST_ID, NetMode, StartSession};
+    use crate::net::{HOST_ID, NetMode, PlayerInput, StartSession};
+    use crate::skills::SkillPath;
     use crate::player::{CrewSize, DASH_COOLDOWN, Dash};
     use crate::room::{Heist, NextSeed, TILE};
     use crate::GamePlugins;
@@ -2094,5 +2269,454 @@ mod tests {
         let clean = hostile.sanitized();
         assert_eq!(clean.name, "2J Mira and");
         assert!(clean.name.len() <= NAME_LEN && clean.name.chars().all(name_allows));
+    }
+
+    /// Riot shield arcs shown so far: a charge siphon drinking a field.
+    #[derive(Resource, Default)]
+    struct SiphonArcs(u32);
+
+    /// A solo host with a lead pirate, a Bulwark or a Hacker, and a Gunner
+    /// crewmate, the deck's guards cleared out and both warded so nothing
+    /// hurts them. The lead stands at `at`, on a run of open floor in sight of
+    /// them 80 either way along x; the crewmate stands 30 behind them.
+    struct Crew {
+        app: App,
+        at: Vec2,
+        /// The Bulwark or Hacker.
+        lead: Entity,
+        mate: Entity,
+    }
+
+    impl Crew {
+        /// With a Bulwark holding `ranks` in the lead.
+        fn new(ranks: SkillRanks) -> Self {
+            Self::with(Loadout { active: Some(Active::RiotShield), skills: ranks, ..Loadout::new(PirateClass::Bulwark) })
+        }
+
+        /// With a Hacker carrying `active` and holding `ranks` in the lead.
+        fn hacker(active: Active, ranks: SkillRanks) -> Self {
+            Self::with(Loadout { active: Some(active), skills: ranks, ..Loadout::new(PirateClass::Hacker) })
+        }
+
+        fn with(lead: Loadout) -> Self {
+            let mut app = App::new();
+            let gunner = Loadout::new(PirateClass::Gunner);
+            app.add_plugins((MinimalPlugins, StatesPlugin))
+                .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(DT)))
+                .add_plugins(GamePlugins)
+                .insert_resource(CrewSize(2))
+                .insert_resource(Loadouts([(HOST_ID, lead), (HOST_ID + 1, gunner)].into_iter().collect()))
+                .insert_resource(NextSeed(7))
+                .insert_resource(Rng::new(7))
+                .init_resource::<SiphonArcs>()
+                .add_observer(|fx: On<Fx>, mut arcs: ResMut<SiphonArcs>| {
+                    if matches!(fx.kind, FxKind::Zap(_)) && fx.color == RIOT_COLOR {
+                        arcs.0 += 1;
+                    }
+                });
+            // Only a real run does this, and it's what wires up effects like `Fx`.
+            app.finish();
+            app.world_mut().trigger(StartSession(NetMode::Solo));
+            for _ in 0..5 {
+                app.update();
+            }
+            assert_eq!(*app.world().resource::<State<GameState>>().get(), GameState::Playing);
+
+            let mut guards = app.world_mut().query_filtered::<Entity, With<Enemy>>();
+            for guard in guards.iter(app.world()).collect::<Vec<_>>() {
+                app.world_mut().despawn(guard);
+            }
+            let grid = app.world().resource::<RoomGrid>();
+            let clear = Vec2::splat(6.0);
+            let mut tiles: Vec<Vec2> = (0..ROWS)
+                .flat_map(|row| (0..COLS).map(move |col| (col, row)))
+                .map(|(col, row)| grid.tile_center(col, row))
+                .collect();
+            tiles.sort_by(|a, b| a.distance(grid.crew_spawn).total_cmp(&b.distance(grid.crew_spawn)));
+            let at = tiles
+                .into_iter()
+                .find(|c| {
+                    (-8..=8).all(|i| {
+                        let spot = *c + Vec2::X * (i as f32 * 10.0);
+                        !grid.collides(spot, clear) && grid.line_of_sight(*c, spot)
+                    })
+                })
+                .expect("a clear run of floor");
+
+            let mut pirates = app.world_mut().query::<(Entity, &Player, &mut Health)>();
+            let (mut lead, mut mate) = (None, None);
+            for (entity, player, mut health) in pirates.iter_mut(app.world_mut()) {
+                health.warded = 1000.0;
+                *(if player.owner == HOST_ID { &mut lead } else { &mut mate }) = Some(entity);
+            }
+            let mut crew = Self { app, at, lead: lead.expect("a lead"), mate: mate.expect("a crewmate") };
+            crew.put(crew.lead, at);
+            crew.put(crew.mate, at - Vec2::X * 30.0);
+            crew
+        }
+
+        fn put(&mut self, entity: Entity, at: Vec2) {
+            let mut transform = self.app.world_mut().get_mut::<Transform>(entity).unwrap();
+            transform.translation.x = at.x;
+            transform.translation.y = at.y;
+        }
+
+        /// Presses Q for a frame, aiming along +x: raises the riot shield, or
+        /// lowers it if it's up.
+        fn toggle_shield(&mut self) {
+            self.press_q(self.at + Vec2::X * 100.0);
+        }
+
+        /// Presses Q for a frame with the crosshair at `aim`.
+        fn press_q(&mut self, aim: Vec2) {
+            let mut controls = self.app.world_mut().get_mut::<Controls>(self.lead).unwrap();
+            controls.apply(&PlayerInput { aim, ability: true, ..default() });
+            self.app.update();
+        }
+
+        /// Spawns a guard of `kind` at `at`, hunting.
+        fn guard(&mut self, kind: EnemyKind, at: Vec2) -> Entity {
+            let guard = spawn_enemy(&mut self.app.world_mut().commands(), kind, at, true);
+            self.app.world_mut().flush();
+            guard
+        }
+
+        /// A guard's shield and hull, all told.
+        fn toughness(&mut self, guard: Entity) -> f32 {
+            let h = self.health(guard);
+            h.current + h.shield
+        }
+
+        fn shield(&mut self) -> Option<(RiotShield, Vec2)> {
+            let mut shields = self.app.world_mut().query::<(&RiotShield, &Transform)>();
+            shields.iter(self.app.world()).next().map(|(s, t)| (s.clone(), t.translation.truncate()))
+        }
+
+        fn ability(&mut self) -> Mut<'_, Ability> {
+            self.app.world_mut().get_mut::<Ability>(self.lead).unwrap()
+        }
+
+        fn health(&mut self, entity: Entity) -> Mut<'_, Health> {
+            self.app.world_mut().get_mut::<Health>(entity).unwrap()
+        }
+
+        /// Fires a shot of `team`'s, credited to `owner`, at the raised shield
+        /// from 30 in front of it.
+        fn shoot_at_shield(&mut self, team: Team, owner: Option<u64>) {
+            let (_, center) = self.shield().expect("the shield is up");
+            let shot = Projectile {
+                team,
+                owner,
+                velocity: Vec2::NEG_X * 200.0,
+                remaining: 200.0,
+                damage: 10.0,
+                knockback: 50.0,
+                pierce: false,
+                color: Color::WHITE,
+                hits: Vec::new(),
+                ricochet: 0.0,
+            };
+            spawn_projectile(&mut self.app.world_mut().commands(), shot, ProjectileLook::EnemyBolt, center + Vec2::X * 30.0);
+            self.app.world_mut().flush();
+        }
+
+        /// Every shot in flight: its side, who it's credited to, its damage,
+        /// knockback and velocity.
+        fn shots(&mut self) -> Vec<(Team, Option<u64>, f32, f32, Vec2)> {
+            let mut shots = self.app.world_mut().query::<&Projectile>();
+            shots.iter(self.app.world()).map(|p| (p.team, p.owner, p.damage, p.knockback, p.velocity)).collect()
+        }
+
+        fn run(&mut self, frames: usize) {
+            for _ in 0..frames {
+                self.app.update();
+            }
+        }
+    }
+
+    #[test]
+    fn a_mirror_plate_throws_the_stations_shots_back_as_the_bulwarks() {
+        let ranks = SkillRanks::default().with(SkillPath::Reflect, 3);
+        let stats = ranks.reflect().unwrap();
+        let mut crew = Crew::new(ranks);
+        crew.toggle_shield();
+        assert_eq!(crew.shield().expect("raised").0.facing, Vec2::X);
+        crew.shoot_at_shield(Team::Enemy, None);
+        // 30 at 200 a second: there inside 9 frames.
+        let mut thrown = None;
+        for _ in 0..20 {
+            crew.run(1);
+            if let Some(shot) = crew.shots().into_iter().find(|s| s.0 == Team::Player) {
+                thrown = Some(shot);
+                break;
+            }
+        }
+        let (_, owner, damage, knockback, velocity) = thrown.expect("thrown back as a crew shot");
+        assert_eq!(owner, Some(HOST_ID), "the Bulwark's to its name");
+        assert!((damage - 10.0 * stats.damage).abs() < 1e-4, "damage {damage}");
+        assert!((knockback - 50.0 * stats.damage).abs() < 1e-4, "knockback {knockback}");
+        assert!(velocity.x > 0.0 && (velocity.length() - 200.0).abs() < 1e-3, "away off the shield's face: {velocity}");
+        assert_eq!(crew.shots().len(), 1, "the station's shot is gone");
+        // It flies clear of the plate it left, rather than stopping on it.
+        crew.run(3);
+        assert!(crew.shots().iter().any(|s| s.0 == Team::Player), "still flying");
+    }
+
+    /// Crew hits seen so far, by whose they were.
+    #[derive(Resource, Default)]
+    struct HitLog(Vec<u64>);
+
+    #[test]
+    fn a_thrown_back_shot_hurts_the_guard_it_seeks_to_the_bulwarks_name() {
+        let mut crew = Crew::new(SkillRanks::default().with(SkillPath::Reflect, 6));
+        crew.app.init_resource::<HitLog>().add_systems(Update, |mut hits: MessageReader<CrewHit>, mut log: ResMut<HitLog>| {
+            log.0.extend(hits.read().map(|hit| hit.owner));
+        });
+        let at = crew.at;
+        let warden = spawn_enemy(&mut crew.app.world_mut().commands(), EnemyKind::Warden, at + Vec2::X * 75.0, true);
+        crew.app.world_mut().flush();
+        crew.app.world_mut().get_mut::<Enemy>(warden).unwrap().stun(1000.0);
+        let full = |crew: &mut Crew| {
+            let h = crew.health(warden);
+            h.current + h.shield
+        };
+        let before = full(&mut crew);
+        crew.toggle_shield();
+        // A few, as some go wide.
+        for _ in 0..5 {
+            crew.shoot_at_shield(Team::Enemy, None);
+            crew.run(30);
+        }
+        assert!(full(&mut crew) < before, "the guard was hit");
+        let log = &crew.app.world().resource::<HitLog>().0;
+        assert!(!log.is_empty() && log.iter().all(|owner| *owner == HOST_ID), "credited to the Bulwark: {log:?}");
+    }
+
+    #[test]
+    fn a_shield_still_just_stops_crew_shots_and_unplated_ones_stop_all() {
+        let mut crew = Crew::new(SkillRanks::default().with(SkillPath::Reflect, 6));
+        crew.toggle_shield();
+        crew.shoot_at_shield(Team::Player, Some(HOST_ID + 1));
+        crew.run(20);
+        assert!(crew.shots().is_empty(), "a crewmate's shot stops dead");
+
+        let mut plain = Crew::new(SkillRanks::default());
+        plain.toggle_shield();
+        plain.shoot_at_shield(Team::Enemy, None);
+        plain.run(20);
+        assert!(plain.shots().is_empty(), "no mirror plate, nothing thrown back");
+    }
+
+    #[test]
+    fn a_charge_siphon_drinks_a_conductors_field() {
+        let ranks = SkillRanks::default().with(SkillPath::Siphon, 6);
+        let rate = ranks.siphon().unwrap();
+        let mut crew = Crew::new(ranks);
+        let at = crew.at;
+        // Behind the Bulwark, well inside its reach.
+        let conductor = spawn_enemy(&mut crew.app.world_mut().commands(), EnemyKind::Conductor, at - Vec2::X * 20.0, true);
+        crew.app.world_mut().flush();
+        crew.toggle_shield();
+        crew.ability().charge = 5.0;
+        crew.run(60);
+        let charge = crew.ability().charge;
+        assert!((charge - (5.0 - 1.0 + rate)).abs() < 0.1, "charge {charge} after a second in the field");
+        assert!(crew.shield().expect("still up").0.siphoning);
+        let arcs = crew.app.world().resource::<SiphonArcs>().0;
+        assert!((2..=4).contains(&arcs), "{arcs} arcs in a second, one about every {SIPHON_FX_GAP}s");
+
+        // Out of the field, it drains as usual again.
+        crew.app.world_mut().despawn(conductor);
+        crew.run(30);
+        let drained = crew.ability().charge;
+        assert!((drained - (charge - 0.5)).abs() < 0.05, "charge {drained} after half a second out of it");
+        assert!(!crew.shield().expect("still up").0.siphoning);
+    }
+
+    #[test]
+    fn a_shield_without_the_siphon_drains_in_a_field() {
+        let mut crew = Crew::new(SkillRanks::default());
+        let at = crew.at;
+        spawn_enemy(&mut crew.app.world_mut().commands(), EnemyKind::Conductor, at - Vec2::X * 20.0, true);
+        crew.app.world_mut().flush();
+        crew.toggle_shield();
+        crew.ability().charge = 5.0;
+        crew.run(60);
+        assert!((crew.ability().charge - 4.0).abs() < 0.05);
+        assert!(!crew.shield().unwrap().0.siphoning);
+        assert_eq!(crew.app.world().resource::<SiphonArcs>().0, 0);
+    }
+
+    #[test]
+    fn a_bastion_bubbles_the_crewmates_nearby_and_waits_out_its_cooldown() {
+        let ranks = SkillRanks::default().with(SkillPath::Bastion, 1);
+        let stats = ranks.bastion().unwrap();
+        let mut crew = Crew::new(ranks);
+        let (bulwark, mate) = (crew.lead, crew.mate);
+        crew.toggle_shield();
+        let bubble = crew.health(mate).clone();
+        assert_eq!((bubble.bubble, bubble.bubble_max), (stats.strength, stats.strength), "the crewmate 30 away");
+        assert!((bubble.bubble_left - stats.life).abs() < 1e-4);
+        assert_eq!(crew.health(bulwark).bubble, 0.0, "not the Bulwark, who has the shield");
+        assert_eq!(crew.ability().bastion, stats.cooldown);
+        let shown = effects(&crew.health(mate).clone(), &Boons::default());
+        assert!(shown.contains(&(format!("BUBBLE {:.0}", stats.strength), RIOT_COLOR)), "{shown:?}");
+
+        // Raised again while it's cooling down: nothing.
+        crew.toggle_shield();
+        crew.health(mate).bubble = 0.0;
+        crew.toggle_shield();
+        assert_eq!(crew.health(mate).bubble, 0.0, "still cooling down");
+
+        // Ready again, but the crewmate's out of reach: nothing, and nothing spent.
+        crew.toggle_shield();
+        crew.ability().bastion = 0.0;
+        crew.put(mate, crew.at - Vec2::X * (stats.radius + 10.0));
+        crew.toggle_shield();
+        assert_eq!(crew.health(mate).bubble, 0.0, "out of reach");
+        assert_eq!(crew.ability().bastion, 0.0, "a bastion that bubbled no one isn't spent");
+
+        // Back in reach, it's thrown, and it fades on its own.
+        crew.toggle_shield();
+        crew.put(mate, crew.at - Vec2::X * 30.0);
+        crew.toggle_shield();
+        assert_eq!(crew.health(mate).bubble, stats.strength);
+        crew.run((stats.life / DT) as usize + 2);
+        assert_eq!(crew.health(mate).bubble, 0.0, "faded");
+    }
+
+    #[test]
+    fn a_wide_net_hacks_guards_further_from_the_crosshair() {
+        // 45 from the crosshair: past the hack's own reach, inside a full wide net's.
+        let hack_from = |ranks: SkillRanks| {
+            let mut crew = Crew::hacker(Active::Hack, ranks);
+            let at = crew.at;
+            let guard = crew.guard(EnemyKind::Warden, at + Vec2::X * 50.0);
+            crew.app.world_mut().get_mut::<Enemy>(guard).unwrap().stun(1000.0);
+            crew.press_q(at + Vec2::X * 5.0);
+            crew.app.world().get::<Enemy>(guard).unwrap().is_hacked()
+        };
+        const { assert!(45.0 > HACK_RADIUS) };
+        assert!(!hack_from(SkillRanks::default()), "out of a plain hack's reach");
+        let wide = SkillRanks::default().with(SkillPath::WideNet, 10);
+        assert!(wide.hack_radius() > 45.0);
+        assert!(hack_from(wide), "caught in the wide net");
+    }
+
+    #[test]
+    fn a_blackout_merges_into_the_one_running() {
+        let mut blackout = Blackout::default();
+        blackout.cast(1, BlackoutStats { life: 8.0, dps: 14.0 });
+        blackout.cast(2, BlackoutStats { life: 4.0, dps: 0.0 });
+        assert_eq!((blackout.left, blackout.dps, blackout.owner), (8.0, 14.0, 2), "the longer and stronger, to the newer caster");
+        // Once it's run out, a new one starts afresh: no burn left over.
+        blackout.left = 0.0;
+        blackout.cast(3, BlackoutStats { life: 4.0, dps: 0.0 });
+        assert_eq!((blackout.left, blackout.dps, blackout.owner), (4.0, 0.0, 3));
+    }
+
+    /// Crew hits seen so far, in full.
+    #[derive(Resource, Default)]
+    struct HitsSeen(Vec<CrewHit>);
+
+    /// Blackout-coloured sparks shown so far.
+    #[derive(Resource, Default)]
+    struct BlackoutSparks(u32);
+
+    /// A Hacker with `ranks` and a blackout on Q, a stunned Warden and a
+    /// stunned hacked one in front of them, and every crew hit and blackout
+    /// spark logged. Returns the crew and both guards.
+    fn blackout_crew(ranks: SkillRanks) -> (Crew, Entity, Entity) {
+        let mut crew = Crew::hacker(Active::Blackout, ranks);
+        crew.app
+            .init_resource::<HitsSeen>()
+            .init_resource::<BlackoutSparks>()
+            .add_systems(Update, |mut hits: MessageReader<CrewHit>, mut seen: ResMut<HitsSeen>| seen.0.extend(hits.read().copied()))
+            .add_observer(|fx: On<Fx>, mut sparks: ResMut<BlackoutSparks>| {
+                if matches!(fx.kind, FxKind::Spark) && fx.color == BLACKOUT_COLOR {
+                    sparks.0 += 1;
+                }
+            });
+        let at = crew.at;
+        let station = crew.guard(EnemyKind::Warden, at + Vec2::X * 40.0);
+        let turned = crew.guard(EnemyKind::Warden, at + Vec2::X * 60.0);
+        for guard in [station, turned] {
+            crew.app.world_mut().get_mut::<Enemy>(guard).unwrap().stun(1000.0);
+        }
+        crew.app.world_mut().get_mut::<Enemy>(turned).unwrap().hack();
+        (crew, station, turned)
+    }
+
+    #[test]
+    fn a_deep_freeze_blackout_lasts_longer() {
+        let ranks = SkillRanks::default().with(SkillPath::DeepFreeze, 10);
+        let life = ranks.blackout().life;
+        assert!(life > BLACKOUT_LIFE);
+        let (mut crew, ..) = blackout_crew(ranks);
+        let at = crew.at;
+        let fresh = crew.guard(EnemyKind::Warden, at - Vec2::X * 40.0);
+        crew.press_q(at + Vec2::X * 100.0);
+        let active = crew.ability().active;
+        assert!((active - life).abs() < 2.0 * DT, "ability active {active}, life {life}");
+        let shown = ability_status(Active::Blackout, &crew.ability().clone(), &Boons::default());
+        assert_eq!(shown, Some((format!("ACTIVE {:.0}s", life.ceil()), false)));
+        // Past where a plain blackout ends, it still holds.
+        crew.run(((BLACKOUT_LIFE + 1.0) / DT) as usize);
+        assert!(crew.app.world().resource::<Blackout>().left > 0.0);
+        assert!(crew.app.world().get::<Enemy>(fresh).unwrap().look().stunned, "still frozen");
+        crew.run(((life - BLACKOUT_LIFE) / DT) as usize);
+        assert_eq!(crew.app.world().resource::<Blackout>().left, 0.0, "over");
+
+        // A plain one runs its usual time.
+        let (mut plain, ..) = blackout_crew(SkillRanks::default());
+        plain.press_q(plain.at + Vec2::X * 100.0);
+        assert!((plain.ability().active - BLACKOUT_LIFE).abs() < 2.0 * DT);
+        plain.run(((BLACKOUT_LIFE + 0.1) / DT) as usize);
+        assert_eq!(plain.app.world().resource::<Blackout>().left, 0.0);
+    }
+
+    #[test]
+    fn a_deep_freeze_burns_the_frozen_to_the_hackers_name() {
+        let ranks = SkillRanks::default().with(SkillPath::DeepFreeze, 10);
+        let dps = ranks.blackout().dps;
+        let (mut crew, station, turned) = blackout_crew(ranks);
+        let (before, turned_before) = (crew.toughness(station), crew.toughness(turned));
+        crew.press_q(crew.at + Vec2::X * 100.0);
+        // The cast's own sparks, one a guard, show a frame later: not the burn's.
+        crew.run(1);
+        crew.app.world_mut().resource_mut::<BlackoutSparks>().0 = 0;
+        crew.run(59);
+        let burned = before - crew.toughness(station);
+        // Four pulses in a second, give or take one at the edge.
+        assert!((burned - dps).abs() <= dps * BURN_PULSE + 0.01, "burned {burned} in a second at {dps} a second");
+        assert_eq!(crew.toughness(turned), turned_before, "the crew's own guard isn't burned");
+        let hits = crew.app.world().resource::<HitsSeen>().0.clone();
+        assert!(!hits.is_empty() && hits.iter().all(|h| h.owner == HOST_ID && !h.drains), "to the Hacker's name: {hits:?}");
+        let dealt: f32 = hits.iter().map(|h| h.dealt).sum();
+        assert!((dealt - burned).abs() < 0.01, "every bit of it reported: {dealt} of {burned}");
+        assert_eq!(crew.app.world().resource::<BlackoutSparks>().0 as usize, hits.len(), "a spark a burn");
+
+        // Burned down, the kill's the Hacker's.
+        let mut health = crew.health(station);
+        (health.current, health.shield) = (1.0, 0.0);
+        crew.app.world_mut().resource_mut::<HitsSeen>().0.clear();
+        crew.run((BURN_PULSE / DT) as usize + 2);
+        let hits = &crew.app.world().resource::<HitsSeen>().0;
+        assert!(hits.iter().any(|h| h.owner == HOST_ID && h.killed), "{hits:?}");
+    }
+
+    #[test]
+    fn a_plain_blackout_burns_nobody() {
+        let (mut crew, station, _) = blackout_crew(SkillRanks::default());
+        let before = crew.toughness(station);
+        crew.press_q(crew.at + Vec2::X * 100.0);
+        // The cast's own sparks, one a guard, show a frame later: not a burn's.
+        crew.run(1);
+        crew.app.world_mut().resource_mut::<BlackoutSparks>().0 = 0;
+        crew.run(120);
+        assert_eq!(crew.toughness(station), before);
+        assert!(crew.app.world().resource::<HitsSeen>().0.is_empty());
+        assert_eq!(crew.app.world().resource::<BlackoutSparks>().0, 0);
+        assert!(crew.app.world().get::<Enemy>(station).unwrap().look().stunned, "frozen all the same");
     }
 }

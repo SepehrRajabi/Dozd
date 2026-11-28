@@ -26,6 +26,7 @@ use crate::loot::LootKind;
 use crate::perks::PerkKind;
 use crate::player::Player;
 use crate::settings::{Settings, read_config, write_config};
+use crate::skills::{BuyError, Part, Progress, Progression, SkillPath, Track};
 use crate::vault::Vault;
 use crate::hud::{self, HudSlot};
 use crate::room;
@@ -36,6 +37,8 @@ const GOLD_FAINT: Color = Color::srgba(1.0, 0.82, 0.35, 0.3);
 const BUTTON: Color = Color::srgb(0.07, 0.08, 0.14);
 const BUTTON_HOVER: Color = Color::srgb(0.14, 0.15, 0.25);
 const BUTTON_PRESSED: Color = Color::srgb(0.3, 0.24, 0.1);
+/// A key cap's face.
+const KEY_CAP: Color = Color::srgb(0.12, 0.13, 0.19);
 const TEXT: Color = Color::srgb(0.9, 0.92, 1.0);
 const DIM: Color = Color::srgba(0.8, 0.85, 1.0, 0.55);
 const ERROR: Color = Color::srgb(1.0, 0.45, 0.4);
@@ -47,6 +50,8 @@ const LEAVE_WINDOW: f32 = 2.5;
 const ADDRESS_REFRESH: f32 = 2.0;
 /// How long COPY reads COPIED after a click.
 const COPIED_TIME: f32 = 1.5;
+/// COPY's label once the code is on the clipboard.
+const COPIED_COLOR: Color = Color::srgb(0.45, 1.0, 0.55);
 
 pub struct MenuPlugin;
 
@@ -59,7 +64,11 @@ impl Plugin for MenuPlugin {
             .init_resource::<LeavePrompt>()
             .init_resource::<HostAddresses>()
             .init_resource::<CopyFeedback>()
+            .init_resource::<LoadoutTab>()
+            .init_resource::<TreeFocus>()
+            .init_resource::<SkillMessage>()
             .add_observer(run_menu_command)
+            .add_observer(skill_actions)
             .add_observer(button_actions)
             .add_observer(choice_actions)
             .add_observer(focus_field)
@@ -88,6 +97,22 @@ impl Plugin for MenuPlugin {
                     update_setting_values.run_if(resource_changed::<Settings>),
                 )
                     .run_if(in_state(GameState::Menu)),
+            )
+            .add_systems(
+                Update,
+                (
+                    loadout_keys,
+                    show_loadout_tab,
+                    draw_skill_tree,
+                    draw_ability_paths,
+                    style_skill_buttons.after(button_styles),
+                    label_skill_keys,
+                    show_skill_message,
+                    show_track_badge,
+                    show_buy_key,
+                )
+                    .chain()
+                    .run_if(in_state(MenuScreen::Loadout).or_else(in_state(GameState::Lobby))),
             )
             .add_systems(
                 Update,
@@ -126,6 +151,7 @@ enum MenuScreen {
     Multiplayer,
     Host,
     Join,
+    /// The pirate's class, abilities and guns, and their class's skill tree.
     Loadout,
     /// Perks and enemies.
     Extras,
@@ -152,6 +178,10 @@ enum MenuCommand {
     OpenHost,
     OpenJoin,
     OpenLoadout,
+    /// Opens one of the loadout screen's tabs.
+    ShowTab(LoadoutTab),
+    /// Buys the next rank of a path.
+    BuySkill(SkillPath),
     OpenExtras,
     OpenPerks,
     OpenEnemies,
@@ -590,16 +620,21 @@ fn text_field(
     };
     let children = children![
         part(FieldText::BeforeCaret, before),
+        // Zero wide in the flow, so the letters either side of it stay
+        // together; the bar hangs over the gap between them.
         (
             Caret,
-            Node {
-                width: Val::Px(2.0),
-                height: Val::Px(22.0),
-                margin: UiRect::horizontal(Val::Px(1.0)),
-                flex_shrink: 0.0,
-                ..default()
-            },
-            BackgroundColor(GOLD),
+            Node { width: Val::Px(0.0), height: Val::Px(22.0), flex_shrink: 0.0, ..default() },
+            children![(
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(-1.0),
+                    width: Val::Px(2.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                BackgroundColor(GOLD),
+            )],
         ),
         part(FieldText::AfterCaret, after),
         // Out of the flow: hidden, it would still crowd what's typed.
@@ -821,7 +856,20 @@ fn join_screen(mut commands: Commands, assets: Res<AssetServer>, memory: Res<Men
     });
 }
 
-fn loadout_screen(mut commands: Commands, assets: Res<AssetServer>) {
+/// How wide the loadout screen's tab bar and the panels under it run: the
+/// width of a row of four gun cards.
+const LOADOUT_WIDTH: f32 = 4.0 * 280.0 + 3.0 * 10.0;
+/// How tall the panel under the tabs is, whichever tab is open, so switching
+/// tabs doesn't shift what's below.
+const TAB_PANEL_HEIGHT: f32 = 280.0;
+/// Room inside the frame around the open tab's panel.
+const TAB_PADDING: f32 = 14.0;
+
+/// The class cards up top pick the pirate, and the tabs under them switch
+/// between their abilities, their guns and their class's skill tree.
+fn loadout_screen(mut commands: Commands, assets: Res<AssetServer>, mut focus: ResMut<TreeFocus>, mut message: ResMut<SkillMessage>) {
+    focus.0 = None;
+    message.left = 0.0;
     commands
         .spawn((
             DespawnOnExit(MenuScreen::Loadout),
@@ -830,23 +878,96 @@ fn loadout_screen(mut commands: Commands, assets: Res<AssetServer>) {
                 height: Val::Percent(100.0),
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
-                padding: UiRect::top(Val::Px(40.0)),
-                row_gap: Val::Px(14.0),
+                padding: UiRect::top(Val::Px(28.0)),
+                row_gap: Val::Px(12.0),
                 ..default()
             },
         ))
         .with_children(|parent| {
             parent.spawn(label("LOADOUT", 28.0, GOLD));
-            parent.spawn(label("Pick your pirate", 15.0, DIM));
-            loadout_cards(parent, &assets);
-            parent.spawn(button("DONE", MenuCommand::Back));
+            class_cards(parent, &assets, false);
+            tabbed_loadout(parent, &assets);
+            parent.spawn((SkillMessageText, label("", 15.0, GOLD), TextLayout::no_wrap(), Node { min_height: Val::Px(18.0), ..default() }));
+            parent.spawn(keyed_button("DONE", MenuCommand::Back, "ESC", "B"));
             parent.spawn(status_line());
         });
 }
 
-/// The class and gun cards: on the loadout screen, and in the lobby.
-fn loadout_cards(parent: &mut ChildSpawnerCommands, assets: &AssetServer) {
-    let card = |width: f32, height: f32, direction: FlexDirection| Node {
+/// The loadout's tabs, ABILITIES, GUNS and SKILLS, on the frame that holds
+/// what they open: on the loadout screen and in the crew lobby alike.
+fn tabbed_loadout(parent: &mut ChildSpawnerCommands, assets: &AssetServer) {
+    // The tabs, sitting on the frame that holds what they open.
+    parent.spawn(Node { flex_direction: FlexDirection::Column, ..default() }).with_children(|tabbed| {
+        loadout_tabs(tabbed);
+        tabbed
+            .spawn((
+                Node {
+                    padding: UiRect::all(Val::Px(TAB_PADDING)),
+                    border: UiRect::all(Val::Px(2.0)),
+                    ..default()
+                },
+                // Solid, to keep the backdrop out from behind the cards.
+                BackgroundColor(Color::srgb(0.03, 0.035, 0.07)),
+                BorderColor::all(GOLD_FAINT),
+            ))
+            .with_children(|frame| {
+                // Picking a path: a key cap across each side edge of the
+                // frame, beside the paths, shown only under SKILLS.
+                for (keys, pad, left) in [("LEFT", "D-LEFT", true), ("RIGHT", "D-RIGHT", false)] {
+                    let edge = Val::Px(-24.0);
+                    frame
+                        .spawn((
+                            SkillsOnly,
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: if left { edge } else { Val::Auto },
+                                right: if left { Val::Auto } else { edge },
+                                top: Val::Px(0.0),
+                                bottom: Val::Px(0.0),
+                                align_items: AlignItems::Center,
+                                ..default()
+                            },
+                            // Over the path panels' edges.
+                            GlobalZIndex(1),
+                        ))
+                        .with_child(key_cap(keys, pad));
+                }
+                let panel = |tab: LoadoutTab| {
+                    (
+                        TabPanel(tab),
+                        Node {
+                            width: Val::Px(LOADOUT_WIDTH),
+                            height: Val::Px(TAB_PANEL_HEIGHT),
+                            flex_direction: FlexDirection::Column,
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::Center,
+                            row_gap: Val::Px(12.0),
+                            ..default()
+                        },
+                    )
+                };
+                frame.spawn(panel(LoadoutTab::Abilities)).with_children(ability_columns);
+                frame.spawn(panel(LoadoutTab::Guns)).with_children(|guns| gun_cards(guns, assets));
+                // `draw_skill_tree` fills it in.
+                frame.spawn((
+                    SkillTree(None),
+                    TabPanel(LoadoutTab::Skills),
+                    Node {
+                        width: Val::Px(LOADOUT_WIDTH),
+                        height: Val::Px(TAB_PANEL_HEIGHT),
+                        column_gap: Val::Px(16.0),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Stretch,
+                        ..default()
+                    },
+                ));
+            });
+    });
+}
+
+/// A card on the loadout screen or in the lobby: a class, an ability or a gun.
+fn card(width: f32, height: f32, direction: FlexDirection) -> Node {
+    Node {
         width: Val::Px(width),
         height: Val::Px(height),
         flex_direction: direction,
@@ -856,81 +977,66 @@ fn loadout_cards(parent: &mut ChildSpawnerCommands, assets: &AssetServer) {
         row_gap: Val::Px(2.0),
         border: UiRect::all(Val::Px(2.0)),
         ..default()
-    };
-    let row = |gap: f32| Node {
+    }
+}
+
+/// A centred row of cards that wraps, `gap` apart.
+fn card_row(gap: f32) -> Node {
+    Node {
         column_gap: Val::Px(gap),
         row_gap: Val::Px(gap),
         flex_wrap: FlexWrap::Wrap,
         justify_content: JustifyContent::Center,
         max_width: Val::Px(880.0),
         ..default()
-    };
+    }
+}
 
-    // Wider than the gun rows, so every class fits on one line.
-    parent.spawn(Node { max_width: Val::Px(1100.0), ..row(16.0) }).with_children(|classes| {
-        for class in PirateClass::ALL {
-            classes
-                .spawn((
-                    Button,
-                    Hovered::default(),
-                    Choice::Class(class),
-                    card(196.0, 150.0, FlexDirection::Column),
-                    BackgroundColor(BUTTON),
-                    BorderColor::all(GOLD_FAINT),
-                ))
-                .with_children(|card| {
-                    card.spawn((
-                        ImageNode::new(assets.load(class.sprite())),
-                        Node {
-                            width: Val::Px(64.0),
-                            height: Val::Px(64.0),
-                            ..default()
-                        },
-                    ));
-                    card.spawn(label(class.name(), 20.0, class.color()));
-                    card.spawn(label(class.perk(), 14.0, TEXT));
-                    card.spawn((ClassNote(class), label("", 12.0, DIM)));
-                });
-        }
-    });
-
-    // The picks of passive and active ability; only the chosen class's show.
-    parent
-        .spawn(Node {
-            column_gap: Val::Px(10.0),
-            align_items: AlignItems::Center,
-            ..default()
-        })
-        .with_children(|row| {
-            let ability = |choice: Choice, name: &'static str, details: &'static str, color: Color| {
-                (
-                    Button,
-                    Hovered::default(),
-                    choice,
-                    Node {
-                        align_items: AlignItems::FlexStart,
-                        padding: UiRect::horizontal(Val::Px(10.0)),
-                        ..card(236.0, 50.0, FlexDirection::Column)
-                    },
-                    BackgroundColor(BUTTON),
-                    BorderColor::all(GOLD_FAINT),
-                    children![label(name, 15.0, color), label(details, 12.0, TEXT)],
-                )
-            };
-            row.spawn(label("PASSIVE", 13.0, DIM));
-            for passive in Passive::ALL {
-                row.spawn(ability(Choice::Passive(passive), passive.name(), passive.details(), passive.class().color()));
-            }
-            row.spawn(Node { width: Val::Px(14.0), ..default() });
-            row.spawn(label("ACTIVE", 13.0, DIM));
-            for active in Active::ALL {
-                row.spawn(ability(Choice::Active(active), active.name(), active.details(), active.class().color()));
+/// A card for each class, to pick which one to play.
+fn class_cards(parent: &mut ChildSpawnerCommands, assets: &AssetServer, compact: bool) {
+    // In the lobby, shorter, to leave room for the crew above: no tagline.
+    let (height, art) = if compact { (96.0, 44.0) } else { (140.0, 64.0) };
+    // Q and E, which step through them, either side.
+    parent.spawn(Node { column_gap: Val::Px(14.0), align_items: AlignItems::Center, ..default() }).with_children(|row| {
+        row.spawn(key_cap("Q", "LB"));
+        // Wider than the gun rows, so every class fits on one line.
+        row.spawn(Node { max_width: Val::Px(1100.0), ..card_row(16.0) }).with_children(|classes| {
+            for class in PirateClass::ALL {
+                classes
+                    .spawn((
+                        Button,
+                        Hovered::default(),
+                        Choice::Class(class),
+                        card(196.0, height, FlexDirection::Column),
+                        BackgroundColor(BUTTON),
+                        BorderColor::all(GOLD_FAINT),
+                    ))
+                    .with_children(|card| {
+                        card.spawn((
+                            ImageNode::new(assets.load(class.sprite())),
+                            Node {
+                                width: Val::Px(art),
+                                height: Val::Px(art),
+                                ..default()
+                            },
+                        ));
+                        card.spawn(label(class.name(), 20.0, class.color()));
+                        if !compact {
+                            card.spawn(label(class.perk(), 14.0, TEXT));
+                        }
+                        card.spawn((ClassNote(class), label("", 12.0, DIM)));
+                    });
             }
         });
+        row.spawn(key_cap("E", "RB"));
+    });
+}
 
+/// How many guns are equipped, over a card for each gun.
+fn gun_cards(parent: &mut ChildSpawnerCommands, assets: &AssetServer) {
     parent.spawn((SlotCount, label("", 15.0, DIM)));
     // Four guns to a line.
-    parent.spawn(Node { max_width: Val::Px(1160.0), ..row(10.0) }).with_children(|guns| {
+    parent.spawn(Node { max_width: Val::Px(1160.0), ..card_row(10.0) }).with_children(|guns| {
         for gun in GunKind::ALL {
             let stats = gun.stats();
             guns.spawn((
@@ -970,7 +1076,826 @@ fn loadout_cards(parent: &mut ChildSpawnerCommands, assets: &AssetServer) {
             });
         }
     });
+}
 
+// ---------------------------------------------------------------------------
+// Skills: the chosen class's tree, under its own tab on the loadout screen,
+// bought into with the credits banked from runs
+// ---------------------------------------------------------------------------
+
+/// A tree's path panel: three to a row, as wide as a codex card.
+const PATH_WIDTH: f32 = CARD_WIDTH;
+/// A path panel in a tree of only one or two.
+const WIDE_PATH_WIDTH: f32 = 520.0;
+/// A button that can't be used: a rank short of credits, or the tree's maxed.
+const BUTTON_DULL: Color = Color::srgb(0.04, 0.04, 0.07);
+/// A chosen card or tab, as the chosen class's card is lit.
+const BUTTON_CHOSEN: Color = Color::srgb(0.2, 0.16, 0.07);
+/// How long a word after a purchase stays up.
+const SKILL_MESSAGE_TIME: f32 = 2.5;
+
+/// A number a rank raises, once it has: bright green, like a pickup.
+const UPGRADE: Color = Color::srgb(0.45, 1.0, 0.55);
+/// The note on a path whose ability isn't the one picked.
+const NEEDS: Color = Color::srgb(1.0, 0.62, 0.4);
+
+/// Which tab of the loadout screen is open under the class cards. Kept
+/// while the game runs, so the screen reopens where it was left.
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum LoadoutTab {
+    /// The picks of passive and active ability.
+    #[default]
+    Abilities,
+    /// The guns.
+    Guns,
+    /// The chosen class's skill tree.
+    Skills,
+}
+
+impl LoadoutTab {
+    const ALL: [LoadoutTab; 3] = [Self::Abilities, Self::Guns, Self::Skills];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Abilities => "ABILITIES",
+            Self::Guns => "GUNS",
+            Self::Skills => "SKILLS",
+        }
+    }
+
+    /// The tab `by` along from this one, round the end and back.
+    fn step(self, by: isize) -> Self {
+        let at = Self::ALL.iter().position(|t| *t == self).unwrap_or(0) as isize;
+        Self::ALL[(at + by).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+}
+
+/// The path picked with the keys or a gamepad, by place in the tree.
+#[derive(Resource, Default)]
+struct TreeFocus(Option<usize>);
+
+/// A word on the last purchase, and how long it has left up.
+#[derive(Resource, Default)]
+struct SkillMessage {
+    text: String,
+    color: Color,
+    left: f32,
+}
+
+/// The banked credits, on the SKILLS tab.
+#[derive(Component)]
+struct SkillCredits;
+
+/// What a tab opens, shown only while it's open.
+#[derive(Component)]
+struct TabPanel(LoadoutTab);
+
+/// Holds the skill tree's path panels, shown under the SKILLS tab: rebuilt
+/// when the class and active ability it was drawn for (kept here) or the
+/// bank changes.
+#[derive(Component)]
+struct SkillTree(Option<(PirateClass, Option<Active>)>);
+
+/// Under an active ability's card on the ABILITIES tab: the paths that build
+/// on it, how far each is bought and what it does there. Filled in by
+/// `draw_ability_paths`.
+#[derive(Component)]
+struct AbilityPaths(Active);
+
+/// A key hint that only means anything under the SKILLS tab.
+#[derive(Component)]
+struct SkillsOnly;
+
+#[derive(Component)]
+struct SkillMessageText;
+
+/// A tab or buy button on the loadout screen, styled by `style_skill_buttons`
+/// rather than `button_styles`.
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum SkillButton {
+    Tab(LoadoutTab),
+    Buy(SkillPath),
+}
+
+/// The ENTER cap in a path's buy button, shown while that path is picked
+/// with the keys.
+#[derive(Component)]
+struct BuyKey(SkillPath);
+
+/// Shows the ENTER cap on the buy button of the path picked with the keys,
+/// and on no other.
+fn show_buy_key(focus: Res<TreeFocus>, loadout: Res<LocalLoadout>, mut caps: Query<(&BuyKey, &mut Node)>) {
+    let focused = focus.0.and_then(|i| SkillPath::of(loadout.0.class).nth(i));
+    for (cap, mut node) in &mut caps {
+        let display = if focused == Some(cap.0) { Display::Flex } else { Display::None };
+        if node.display != display {
+            node.display = display;
+        }
+    }
+}
+
+/// Says which progression, solo or multiplayer, the loadout shown spends and
+/// ranks up: the main menu's is always the solo one, the crew lobby's the
+/// multiplayer one. There's no switching between them, so there's no
+/// mistaking which one a purchase goes to.
+#[derive(Component)]
+struct TrackBadge;
+
+/// Under the `TrackBadge`: that the other progression is separate.
+#[derive(Component)]
+struct TrackNote;
+
+/// Fills in the `TrackBadge` and its note for the session the loadout's in.
+fn show_track_badge(
+    mode: Res<NetMode>,
+    mut badge: Query<&mut Text, (With<TrackBadge>, Without<TrackNote>)>,
+    mut note: Query<&mut Text, (With<TrackNote>, Without<TrackBadge>)>,
+    added: Query<(), Added<TrackBadge>>,
+) {
+    if !mode.is_changed() && added.is_empty() {
+        return;
+    }
+    let (title, other) = match Track::of(&mode) {
+        Track::Solo => ("SOLO PROGRESS", "Kept apart from multiplayer"),
+        Track::Multiplayer => ("MULTIPLAYER PROGRESS", "Kept apart from solo"),
+    };
+    for mut text in &mut badge {
+        text.0 = title.into();
+    }
+    for mut text in &mut note {
+        text.0 = other.into();
+    }
+}
+
+/// A key cap on the loadout screen naming its keys or, while a gamepad is in
+/// use, its buttons.
+#[derive(Component)]
+struct SkillKey {
+    keys: &'static str,
+    pad: &'static str,
+}
+
+/// Credits as `hud::credits` shows them; a bank too big for that reads as its most.
+fn bank_credits(credits: u64) -> String {
+    hud::credits(u32::try_from(credits).unwrap_or(u32::MAX))
+}
+
+/// ABILITIES, GUNS and SKILLS, along the top of the frame that holds what they open,
+/// with the word on the last purchase beside them.
+fn loadout_tabs(parent: &mut ChildSpawnerCommands) {
+    let tab = |which: LoadoutTab| {
+        (
+            Button,
+            Hovered::default(),
+            MenuCommand::ShowTab(which),
+            SkillButton::Tab(which),
+            Node {
+                width: Val::Px(220.0),
+                height: Val::Px(40.0),
+                // Never squeezed by the word on a purchase beside them.
+                flex_shrink: 0.0,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(12.0),
+                // Open at the bottom, onto the line under the tabs.
+                border: UiRect { bottom: Val::Px(0.0), ..UiRect::all(Val::Px(2.0)) },
+                ..default()
+            },
+            BackgroundColor(BUTTON),
+            BorderColor::all(GOLD_FAINT),
+        )
+    };
+    parent
+        .spawn(Node {
+            width: Val::Px(LOADOUT_WIDTH + 2.0 * (TAB_PADDING + 2.0)),
+            column_gap: Val::Px(6.0),
+            align_items: AlignItems::FlexEnd,
+            ..default()
+        })
+        .with_children(|bar| {
+            let cap_node = Node { align_self: AlignSelf::Center, ..default() };
+            bar.spawn(cap_node.clone()).with_child(key_cap("SHIFT+TAB", "LT"));
+            for which in LoadoutTab::ALL {
+                bar.spawn(tab(which)).with_children(|tab| {
+                    tab.spawn(label(which.name(), 18.0, TEXT));
+                    if which == LoadoutTab::Skills {
+                        tab.spawn((SkillCredits, label("", 14.0, GOLD), TextLayout::no_wrap()));
+                    }
+                });
+            }
+            // Which progression this loadout spends and ranks up, at the far end.
+            bar.spawn(cap_node).with_child(key_cap("TAB", "RT"));
+            // Shaped like a tab, but not one: a label on the frame's corner.
+            bar.spawn((
+                Node {
+                    height: Val::Px(40.0),
+                    margin: UiRect::left(Val::Auto),
+                    padding: UiRect::horizontal(Val::Px(14.0)),
+                    flex_direction: FlexDirection::Column,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::FlexEnd,
+                    border: UiRect { bottom: Val::Px(0.0), ..UiRect::all(Val::Px(2.0)) },
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.03, 0.035, 0.07)),
+                BorderColor::all(GOLD_FAINT),
+            ))
+            .with_children(|badge| {
+                badge.spawn((TrackBadge, label("", 15.0, GOLD), TextLayout::no_wrap()));
+                badge.spawn((TrackNote, label("", 12.0, DIM), TextLayout::no_wrap()));
+            });
+        });
+}
+
+/// A key cap naming the key that does something, or, while a gamepad is in
+/// use, its button: set beside or on what it changes (see `label_skill_keys`).
+fn key_cap(keys: &'static str, pad: &'static str) -> impl Bundle {
+    (
+        Node {
+            padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)),
+            border: UiRect { bottom: Val::Px(3.0), ..UiRect::all(Val::Px(1.0)) },
+            flex_shrink: 0.0,
+            ..default()
+        },
+        // Solid, as some sit across the frame's edge.
+        BackgroundColor(KEY_CAP),
+        BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.4)),
+        children![(SkillKey { keys, pad }, label(keys, 12.0, TEXT), TextLayout::no_wrap())],
+    )
+}
+
+/// A button with the key cap that does the same at its left.
+fn keyed_button(text: &str, command: MenuCommand, keys: &'static str, pad: &'static str) -> impl Bundle {
+    (
+        Button,
+        Hovered::default(),
+        command,
+        Node {
+            width: Val::Px(320.0),
+            height: Val::Px(46.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(12.0),
+            border: UiRect::all(Val::Px(2.0)),
+            ..default()
+        },
+        BackgroundColor(BUTTON),
+        BorderColor::all(GOLD_FAINT),
+        children![key_cap(keys, pad), (Text::new(text), TextFont::from_font_size(20.0), TextColor(TEXT))],
+    )
+}
+
+/// Shows the open tab's panel and its key hints, and hides the others'. The
+/// hints for picking and buying paths only show for a class that has some.
+fn show_loadout_tab(
+    tab: Res<LoadoutTab>,
+    loadout: Res<LocalLoadout>,
+    mut panels: Query<(&TabPanel, &mut Node), Without<SkillsOnly>>,
+    mut hints: Query<&mut Node, (With<SkillsOnly>, Without<TabPanel>)>,
+    added: Query<(), Added<TabPanel>>,
+) {
+    if !tab.is_changed() && !loadout.is_changed() && added.is_empty() {
+        return;
+    }
+    let shown = |on: bool| if on { Display::Flex } else { Display::None };
+    let skills = *tab == LoadoutTab::Skills;
+    let paths = SkillPath::of(loadout.0.class).next().is_some();
+    let show = |node: &mut Mut<Node>, on: bool| {
+        if node.display != shown(on) {
+            node.display = shown(on);
+        }
+    };
+    for (panel, mut node) in &mut panels {
+        show(&mut node, panel.0 == *tab);
+    }
+    for mut node in &mut hints {
+        show(&mut node, skills && paths);
+    }
+}
+
+/// Fills the SKILLS tab with the chosen class's tree, a panel to each path,
+/// afresh whenever the class, its active ability or the bank changes, and
+/// keeps the tab's banked credits up to date.
+fn draw_skill_tree(
+    mut commands: Commands,
+    progression: Res<Progression>,
+    mode: Res<NetMode>,
+    loadout: Res<LocalLoadout>,
+    tree: Single<(Entity, &mut SkillTree)>,
+    mut credits: Single<&mut Text, With<SkillCredits>>,
+) {
+    let (entity, mut tree) = tree.into_inner();
+    let (class, active) = (loadout.0.class, loadout.0.active);
+    if !progression.is_changed() && !mode.is_changed() && tree.0 == Some((class, active)) {
+        return;
+    }
+    let progress = progression.get(Track::of(&mode));
+    tree.0 = Some((class, active));
+    let content = bank_credits(progress.credits);
+    if credits.0 != content {
+        credits.0 = content;
+    }
+    commands.entity(entity).despawn_related::<Children>().with_children(|tree| {
+        let paths: Vec<SkillPath> = SkillPath::of(class).collect();
+        if paths.is_empty() {
+            tree.spawn((
+                label(format!("No skills for the {} yet", class.name()), 16.0, DIM),
+                Node { align_self: AlignSelf::Center, ..default() },
+            ));
+        }
+        // Three to a row fill it; fewer stand wider, centred.
+        let width = if paths.len() >= 3 { PATH_WIDTH } else { WIDE_PATH_WIDTH };
+        for path in paths {
+            let needs = Some(path.active()).filter(|wanted| active != Some(*wanted));
+            path_panel(tree, progress, path, class.color(), width, needs);
+        }
+    });
+}
+
+/// One path of a tree: what it does, how far it's bought, what the next rank
+/// adds, and the button that buys it. `needs` is the active ability it builds
+/// on when that isn't the one picked: the panel says so, and stands back a bit.
+fn path_panel(
+    tree: &mut ChildSpawnerCommands,
+    progress: &Progress,
+    path: SkillPath,
+    color: Color,
+    width: f32,
+    needs: Option<Active>,
+) {
+    let (rank, max) = (progress.rank(path), path.max_rank());
+    let cost = progress.next_cost(path);
+    let affordable = cost.is_some_and(|c| progress.credits >= c as u64);
+    let (background, edge, title) = match needs {
+        Some(_) => (BUTTON_DULL, color.with_alpha(0.22), color.with_alpha(0.6)),
+        None => (BUTTON, color.with_alpha(0.5), color),
+    };
+    tree.spawn((
+        Node {
+            width: Val::Px(width),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(5.0),
+            padding: UiRect::axes(Val::Px(16.0), Val::Px(10.0)),
+            border: UiRect::all(Val::Px(2.0)),
+            ..default()
+        },
+        BackgroundColor(background),
+        BorderColor::all(edge),
+    ))
+    .with_children(|panel| {
+        panel
+            .spawn(Node { justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::Baseline, ..default() })
+            .with_children(|heading| {
+                heading.spawn((label(path.name(), 20.0, title), TextLayout::no_wrap()));
+                let tint = if rank == max { GOLD } else { TEXT };
+                heading.spawn((label(format!("RANK {rank} / {max}"), 14.0, tint), TextLayout::no_wrap()));
+            });
+        panel.spawn(label(path.blurb(), 14.0, DIM));
+        if let Some(active) = needs {
+            panel.spawn(label(format!("Needs {} on Q", active.name()), 12.0, NEEDS));
+        }
+        // A pip a rank, lit for each one bought.
+        panel
+            .spawn(Node { column_gap: Val::Px(4.0), margin: UiRect::vertical(Val::Px(3.0)), ..default() })
+            .with_children(|pips| {
+                for i in 0..max {
+                    let lit = i < rank;
+                    pips.spawn((
+                        Node { flex_grow: 1.0, height: Val::Px(8.0), border: UiRect::all(Val::Px(1.0)), ..default() },
+                        BackgroundColor(if lit { GOLD } else { Color::srgba(1.0, 1.0, 1.0, 0.05) }),
+                        BorderColor::all(if lit { GOLD } else { GOLD_FAINT }),
+                    ));
+                }
+            });
+        let effect = |panel: &mut ChildSpawnerCommands, heading: String, body: &dyn Fn(&mut ChildSpawnerCommands)| {
+            panel.spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(1.0), ..default() }).with_children(
+                |line| {
+                    line.spawn(label(heading, 12.0, DIM));
+                    body(line);
+                },
+            );
+        };
+        fn plain(text: &'static str) -> impl Fn(&mut ChildSpawnerCommands) {
+            move |line| {
+                line.spawn(label(text, 15.0, DIM));
+            }
+        }
+        // What it does now: nothing yet for a path that unlocks, the ability
+        // as it comes for one that only improves it.
+        let now = path.describe_parts(rank);
+        match rank {
+            0 if path.unlocks() => effect(panel, "NOW".into(), &plain("Locked")),
+            0 => effect(panel, "NOW  -  BASE".into(), &|line| stat_line(line, &now, None, 15.0, DIM, TEXT)),
+            _ => effect(panel, format!("NOW  -  RANK {rank}"), &|line| stat_line(line, &now, None, 15.0, DIM, TEXT)),
+        }
+        if rank < max {
+            let next = path.describe_parts(rank + 1);
+            // Against what it does now, if it does anything yet: an unlock's
+            // numbers are all new.
+            let before = (!now.is_empty()).then_some(now.as_slice());
+            effect(panel, format!("NEXT  -  RANK {}", rank + 1), &|line| {
+                stat_line(line, &next, before, 15.0, GOLD, if before.is_some() { TEXT } else { UPGRADE })
+            });
+        } else {
+            effect(panel, "NEXT".into(), &plain("Fully upgraded"));
+        }
+        let button_node = Node {
+            height: Val::Px(40.0),
+            flex_shrink: 0.0,
+            // Lined up at the bottom of every panel, however tall the text above.
+            margin: UiRect::top(Val::Auto),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            border: UiRect::all(Val::Px(2.0)),
+            ..default()
+        };
+        match cost {
+            Some(cost) => {
+                let verb = if rank == 0 && path.unlocks() { "UNLOCK" } else { "UPGRADE" };
+                panel.spawn((
+                    Button,
+                    Hovered::default(),
+                    MenuCommand::BuySkill(path),
+                    SkillButton::Buy(path),
+                    Node { column_gap: Val::Px(12.0), ..button_node },
+                    BackgroundColor(BUTTON),
+                    BorderColor::all(GOLD_FAINT),
+                    children![
+                        // Shown on the path picked with the keys (see `show_buy_key`).
+                        (BuyKey(path), key_cap("ENTER", "A")),
+                        label(format!("{verb}  {}", hud::credits(cost)), 18.0, if affordable { TEXT } else { DIM }),
+                    ],
+                ));
+            }
+            None => {
+                panel.spawn((
+                    button_node,
+                    BackgroundColor(BUTTON_DULL),
+                    BorderColor::all(GOLD_FAINT),
+                    children![label("MAXED", 18.0, GOLD)],
+                ));
+            }
+        }
+    });
+}
+
+/// A path's effect as one line of text, `size` high, its words in `words`
+/// and its numbers picked out in `stats`, a touch bigger. Given `before`, the
+/// same path a rank lower, a number that differs from its match there shows
+/// in `UPGRADE` with how far it moved, and the rest in `stats`.
+fn stat_line(
+    parent: &mut ChildSpawnerCommands,
+    parts: &[Part],
+    before: Option<&[Part]>,
+    size: f32,
+    words: Color,
+    stats: Color,
+) {
+    let mut was = before.map(|parts| parts.iter().filter(|p| p.stat));
+    parent.spawn((Text::default(), TextFont::from_font_size(size), TextColor(words))).with_children(|text| {
+        // Bigger rather than bold: the game's font has no bold face.
+        let stat_font = TextFont::from_font_size(size + STAT_GROWTH);
+        for part in parts {
+            if !part.stat {
+                text.spawn((TextSpan::new(part.text.clone()), TextFont::from_font_size(size), TextColor(words)));
+                continue;
+            }
+            // A number with nothing to match (deep freeze's burn, joining at
+            // its first rank) is as new as one that moved.
+            let was = was.as_mut().map(|was| was.next().map(|p| p.text.as_str()));
+            let delta = match was {
+                Some(Some(old)) if old == part.text => None,
+                Some(Some(old)) => Some(stat_delta(old, &part.text)),
+                Some(None) => Some(None),
+                None => None,
+            };
+            let tint = if delta.is_some() { UPGRADE } else { stats };
+            text.spawn((TextSpan::new(part.text.clone()), stat_font.clone(), TextColor(tint)));
+            if let Some(Some(delta)) = delta {
+                text.spawn((
+                    TextSpan::new(format!(" ({delta})")),
+                    TextFont::from_font_size(size - 3.0),
+                    TextColor(UPGRADE.with_alpha(0.7)),
+                ));
+            }
+        }
+    });
+}
+
+/// How much bigger a stat draws than the words around it.
+const STAT_GROWTH: f32 = 2.0;
+
+/// How far a stat moved between two ranks' texts, like `+8%` from `38%` to
+/// `46%` or `-1s` from `24s` to `23s`, in the newer's decimals and with its
+/// unit if that's a short one. `None` if either isn't a plain number.
+fn stat_delta(old: &str, new: &str) -> Option<String> {
+    // The number in a stat, its decimals, and what follows it.
+    fn number(text: &str) -> Option<(f32, usize, &str)> {
+        let start = text.find(|c: char| c.is_ascii_digit())?;
+        let rest = &text[start..];
+        let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
+        let digits = &rest[..end];
+        let decimals = digits.split_once('.').map_or(0, |(_, d)| d.len());
+        Some((digits.parse().ok()?, decimals, rest[end..].trim()))
+    }
+    let ((was, _, _), (now, decimals, unit)) = (number(old)?, number(new)?);
+    let unit = if matches!(unit, "%" | "s") { unit } else { "" };
+    let delta = now - was;
+    (delta.abs() > 1e-4).then(|| format!("{delta:+.decimals$}{unit}"))
+}
+
+/// The passive and active abilities the chosen class picks from, as two
+/// columns of big cards on the ABILITIES tab. Every class's are here, and
+/// `show_ability_choices` shows the chosen class's.
+fn ability_columns(parent: &mut ChildSpawnerCommands) {
+    let ability = |choice: Choice, name: &'static str, details: &'static str, color: Color| {
+        (
+            Button,
+            Hovered::default(),
+            choice,
+            Node {
+                width: Val::Percent(100.0),
+                min_height: Val::Px(72.0),
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::Center,
+                row_gap: Val::Px(4.0),
+                padding: UiRect::axes(Val::Px(18.0), Val::Px(10.0)),
+                border: UiRect::all(Val::Px(2.0)),
+                ..default()
+            },
+            BackgroundColor(BUTTON),
+            BorderColor::all(GOLD_FAINT),
+            children![label(name, 22.0, color), label(details, 15.0, TEXT)],
+        )
+    };
+    let column = |row: &mut ChildSpawnerCommands, heading: &str, note: &str, fill: &dyn Fn(&mut ChildSpawnerCommands)| {
+        row.spawn(Node {
+            width: Val::Px((LOADOUT_WIDTH - ABILITY_GAP) / 2.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(10.0),
+            ..default()
+        })
+        .with_children(|cards| {
+            cards
+                .spawn(Node { column_gap: Val::Px(10.0), align_items: AlignItems::Baseline, ..default() })
+                .with_children(|title| {
+                    title.spawn(label(heading, 16.0, GOLD));
+                    title.spawn(label(note, 13.0, DIM));
+                });
+            fill(cards);
+        });
+    };
+    parent
+        // The columns' headings line up, and the pair sits in the middle.
+        .spawn(Node { width: Val::Percent(100.0), column_gap: Val::Px(ABILITY_GAP), align_items: AlignItems::FlexStart, ..default() })
+        .with_children(|row| {
+            column(row, "PASSIVE", "always on", &|column| {
+                for passive in Passive::ALL {
+                    column.spawn(ability(Choice::Passive(passive), passive.name(), passive.details(), passive.class().color()));
+                }
+            });
+            column(row, "ACTIVE", "on Q", &|column| {
+                for active in Active::ALL {
+                    column
+                        .spawn(ability(Choice::Active(active), active.name(), active.details(), active.class().color()))
+                        .with_children(|card| {
+                            card.spawn((
+                                AbilityPaths(active),
+                                Node {
+                                    flex_direction: FlexDirection::Column,
+                                    row_gap: Val::Px(3.0),
+                                    margin: UiRect::top(Val::Px(4.0)),
+                                    ..default()
+                                },
+                            ));
+                        });
+                }
+            });
+        });
+}
+
+/// Between the ABILITIES tab's two columns.
+const ABILITY_GAP: f32 = 24.0;
+
+/// Lists under each active ability's card the paths that build on it, their
+/// ranks and what they do there, as the bank buys them.
+fn draw_ability_paths(
+    mut commands: Commands,
+    progression: Res<Progression>,
+    mode: Res<NetMode>,
+    lists: Query<(Entity, &AbilityPaths)>,
+    added: Query<(), Added<AbilityPaths>>,
+) {
+    if !progression.is_changed() && !mode.is_changed() && added.is_empty() {
+        return;
+    }
+    let progress = progression.get(Track::of(&mode));
+    for (entity, list) in &lists {
+        commands.entity(entity).despawn_related::<Children>().with_children(|rows| {
+            for path in SkillPath::ALL.into_iter().filter(|p| p.active() == list.0) {
+                let rank = progress.rank(path);
+                // Lined up at the top, should a long effect wrap.
+                rows.spawn(Node { column_gap: Val::Px(10.0), align_items: AlignItems::FlexStart, ..default() })
+                    .with_children(|line| {
+                        line.spawn((
+                            label(path.name(), 13.0, GOLD),
+                            TextLayout::no_wrap(),
+                            Node { width: Val::Px(112.0), flex_shrink: 0.0, ..default() },
+                        ));
+                        line.spawn((
+                            label(format!("{rank} / {}", path.max_rank()), 13.0, if rank > 0 { TEXT } else { DIM }),
+                            TextLayout::no_wrap(),
+                            Node { width: Val::Px(56.0), flex_shrink: 0.0, ..default() },
+                        ));
+                        let parts = path.describe_parts(rank);
+                        if parts.is_empty() {
+                            line.spawn(label("Locked", 13.0, DIM));
+                        } else {
+                            stat_line(line, &parts, None, 13.0, DIM, TEXT);
+                        }
+                    });
+            }
+        });
+    }
+}
+
+/// Switches the loadout screen's tab, or buys a rank, from its buttons and keys.
+fn skill_actions(
+    command: On<MenuCommand>,
+    mode: Res<NetMode>,
+    mut progression: ResMut<Progression>,
+    mut tab: ResMut<LoadoutTab>,
+    mut message: ResMut<SkillMessage>,
+) {
+    match *command {
+        MenuCommand::ShowTab(shown) => {
+            tab.set_if_neq(shown);
+        }
+        MenuCommand::BuySkill(path) => {
+            // A failed buy changes nothing, so it mustn't look like it did
+            // and set off a save. It spends the bank of the progression shown:
+            // solo in the main menu, multiplayer in the crew lobby.
+            let bought = progression.bypass_change_detection().get_mut(Track::of(&mode)).buy(path);
+            if bought.is_ok() {
+                progression.set_changed();
+            }
+            let (text, color) = match bought {
+                Ok(1) if path.unlocks() => (format!("{} unlocked", path.name()), GOLD),
+                Ok(rank) => (format!("{} upgraded to rank {rank}", path.name()), GOLD),
+                Err(BuyError::Short(short)) => (format!("Need {} more to buy that", hud::credits(short)), ERROR),
+                Err(BuyError::Maxed) => (format!("{} is fully upgraded", path.name()), DIM),
+            };
+            *message = SkillMessage { text, color, left: SKILL_MESSAGE_TIME };
+        }
+        _ => {}
+    }
+}
+
+/// Keys and gamepads on the loadout screen: Q and E (or the bumpers) pick the
+/// class before or after (in the lobby, past those crewmates took), TAB and
+/// Shift+TAB (or the triggers) step through the tabs, and under SKILLS the arrows (or the d-pad) pick a path and Enter (or A) buys
+/// its next rank. ESC goes back, as everywhere (see `back_on_escape`).
+#[allow(clippy::too_many_arguments)]
+fn loadout_keys(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    pads: Query<&Gamepad>,
+    tab: Res<LoadoutTab>,
+    (state, local, roster): (Res<State<GameState>>, Res<LocalId>, Option<Single<&Roster>>),
+    mut loadout: ResMut<LocalLoadout>,
+    mut notice: ResMut<Notice>,
+    mut focus: ResMut<TreeFocus>,
+    mut message: ResMut<SkillMessage>,
+) {
+    let pad = |button: GamepadButton| pads.iter().any(|p| p.just_pressed(button));
+    let class_step = if keys.just_pressed(KeyCode::KeyE) || pad(GamepadButton::RightTrigger) {
+        1
+    } else if keys.just_pressed(KeyCode::KeyQ) || pad(GamepadButton::LeftTrigger) {
+        -1
+    } else {
+        0
+    };
+    if class_step != 0 {
+        // In the lobby, past the classes crewmates have taken.
+        let taken = |class: PirateClass| {
+            *state.get() == GameState::Lobby && roster.as_deref().is_some_and(|r| taken_by(r, class, local.0).is_some())
+        };
+        let all = PirateClass::ALL;
+        let at = all.iter().position(|c| *c == loadout.0.class).unwrap_or(0) as isize;
+        let next = (1..all.len() as isize)
+            .map(|step| all[(at + class_step * step).rem_euclid(all.len() as isize) as usize])
+            .find(|class| !taken(*class));
+        let Some(next) = next else { return };
+        loadout.0.set_class(next);
+        loadout.0.save();
+        notice.0 = None;
+        message.left = 0.0;
+        // Still on a path, if the new tree has any.
+        let paths = SkillPath::of(loadout.0.class).count();
+        focus.0 = focus.0.filter(|_| paths > 0).map(|i| i.min(paths - 1));
+        return;
+    }
+    let tab_key = keys.just_pressed(KeyCode::Tab);
+    if tab_key || pad(GamepadButton::LeftTrigger2) || pad(GamepadButton::RightTrigger2) {
+        let back = (tab_key && keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])) || pad(GamepadButton::LeftTrigger2);
+        commands.trigger(MenuCommand::ShowTab(tab.step(if back { -1 } else { 1 })));
+        return;
+    }
+
+    let paths = SkillPath::of(loadout.0.class).count();
+    if *tab != LoadoutTab::Skills || paths == 0 {
+        return;
+    }
+    let path_step = if keys.just_pressed(KeyCode::ArrowRight) || pad(GamepadButton::DPadRight) {
+        1
+    } else if keys.just_pressed(KeyCode::ArrowLeft) || pad(GamepadButton::DPadLeft) {
+        -1
+    } else {
+        0
+    };
+    if path_step != 0 {
+        focus.0 = Some(match focus.0 {
+            // The first press picks the path at that end.
+            None if path_step > 0 => 0,
+            None => paths - 1,
+            Some(i) => i.saturating_add_signed(path_step).min(paths - 1),
+        });
+    }
+    let buy = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space]) || pad(GamepadButton::South);
+    if buy {
+        match focus.0.and_then(|i| SkillPath::of(loadout.0.class).nth(i)) {
+            Some(path) => commands.trigger(MenuCommand::BuySkill(path)),
+            // Nothing picked yet: the first press only picks.
+            None => focus.0 = Some(0),
+        }
+    }
+}
+
+/// Lights the open tab, and dims the buy buttons a rank the bank can't
+/// cover. The path picked with the keys lights as if hovered.
+fn style_skill_buttons(
+    progression: Res<Progression>,
+    mode: Res<NetMode>,
+    loadout: Res<LocalLoadout>,
+    tab: Res<LoadoutTab>,
+    focus: Res<TreeFocus>,
+    mut buttons: Query<(&SkillButton, &Hovered, Has<Pressed>, &mut BackgroundColor, &mut BorderColor)>,
+) {
+    let focused = focus.0.and_then(|i| SkillPath::of(loadout.0.class).nth(i));
+    let progress = progression.get(Track::of(&mode));
+    for (button, hovered, pressed, mut background, mut border) in &mut buttons {
+        let (bg, edge) = match *button {
+            SkillButton::Tab(which) => match (pressed, which == *tab, hovered.get()) {
+                (true, _, _) => (BUTTON_PRESSED, GOLD),
+                (false, true, _) => (BUTTON_CHOSEN, GOLD),
+                (false, false, true) => (BUTTON_HOVER, GOLD_FAINT),
+                (false, false, false) => (BUTTON, GOLD_FAINT),
+            },
+            SkillButton::Buy(path) => {
+                let lit = hovered.get() || focused == Some(path);
+                let affordable = progress.next_cost(path).is_some_and(|c| progress.credits >= c as u64);
+                match (affordable, pressed, lit) {
+                    (true, true, _) => (BUTTON_PRESSED, GOLD),
+                    (true, false, true) => (BUTTON_HOVER, GOLD),
+                    (true, false, false) => (BUTTON, GOLD_FAINT),
+                    // Short of credits: it stays dull, and only outlines when picked.
+                    (false, _, true) => (BUTTON_DULL, GOLD_FAINT),
+                    (false, _, false) => (BUTTON_DULL, Color::NONE),
+                }
+            }
+        };
+        background.set_if_neq(BackgroundColor(bg));
+        border.set_if_neq(BorderColor::all(edge));
+    }
+}
+
+/// Names the gamepad's buttons in the loadout screen's hints while one is in use.
+fn label_skill_keys(device: Res<LastDevice>, mut caps: Query<(Ref<SkillKey>, &mut Text)>) {
+    for (cap, mut text) in &mut caps {
+        if device.is_changed() || cap.is_added() {
+            let content = if *device == LastDevice::Pad { cap.pad } else { cap.keys };
+            if text.0 != content {
+                text.0 = content.into();
+            }
+        }
+    }
+}
+
+/// Shows the word on the last purchase, fading out over its last second.
+fn show_skill_message(
+    time: Res<Time>,
+    mut message: ResMut<SkillMessage>,
+    mut text: Single<(&mut Text, &mut TextColor), With<SkillMessageText>>,
+) {
+    if message.left > 0.0 {
+        message.left = (message.left - time.delta_secs()).max(0.0);
+    }
+    let (text, color) = &mut *text;
+    let content = if message.left > 0.0 { message.text.as_str() } else { "" };
+    if text.0 != content {
+        text.0 = content.into();
+    }
+    color.set_if_neq(TextColor(message.color.with_alpha(message.left.min(1.0))));
 }
 
 /// One card on the perks or enemies screen.
@@ -1181,8 +2106,11 @@ fn codex_screen(
 /// so other systems can tint a button between times.
 fn button_styles(
     mut released: RemovedComponents<Pressed>,
-    touched: Query<Entity, (Or<(Changed<Hovered>, Added<Pressed>)>, With<Button>, Without<Choice>)>,
-    mut buttons: Query<(&Hovered, Has<Pressed>, &mut BackgroundColor, &mut BorderColor), (With<Button>, Without<Choice>)>,
+    touched: Query<Entity, (Or<(Changed<Hovered>, Added<Pressed>)>, With<Button>, Without<Choice>, Without<SkillButton>)>,
+    mut buttons: Query<
+        (&Hovered, Has<Pressed>, &mut BackgroundColor, &mut BorderColor),
+        (With<Button>, Without<Choice>, Without<SkillButton>),
+    >,
 ) {
     let touched: Vec<Entity> = touched.iter().chain(released.read()).collect();
     for entity in touched {
@@ -1262,6 +2190,8 @@ fn run_menu_command(
             notice.0 = None;
             screen.set(MenuScreen::Loadout);
         }
+        // The loadout screen's own: see `skill_actions`.
+        MenuCommand::ShowTab(_) | MenuCommand::BuySkill(_) => {}
         MenuCommand::OpenMultiplayer => screen.set(MenuScreen::Multiplayer),
         MenuCommand::OpenExtras => screen.set(MenuScreen::Extras),
         MenuCommand::OpenPerks => screen.set(MenuScreen::Perks),
@@ -1332,8 +2262,18 @@ fn run_menu_command(
                 (None, NetMode::Host { code, .. } | NetMode::Join { code, .. }) => code.clone(),
                 (None, NetMode::Solo) => return,
             };
+            let text = show_code(&code);
             let done = clipboard.ok_or_else(|| "no clipboard".to_string()).and_then(|mut clipboard| {
-                clipboard.set_text(show_code(&code)).map_err(|e| e.to_string())
+                clipboard.set_text(text.as_str()).map_err(|e| e.to_string())?;
+                // Only what the clipboard really holds afterwards counts as
+                // copied: read it back.
+                match clipboard.fetch_text().poll_result() {
+                    Some(Ok(held)) if held == text => Ok(()),
+                    Some(Ok(_)) => Err("the clipboard held something else afterwards".to_string()),
+                    Some(Err(error)) => Err(format!("couldn't read it back: {error}")),
+                    // Still being read (only on the web): the write went through.
+                    None => Ok(()),
+                }
             });
             if let Err(error) = &done {
                 warn!("Couldn't copy the room code: {error}");
@@ -1635,21 +2575,27 @@ fn update_host_hint(
     }
 }
 
-/// COPY reads COPIED for a moment after a click, or says the clipboard
-/// wouldn't take it.
-fn update_copy_buttons(time: Res<Time>, mut copied: ResMut<CopyFeedback>, mut labels: Query<&mut Text, With<CopyLabel>>) {
+/// COPY reads COPIED, in green, for a moment after a click that put the code
+/// on the clipboard (checked by reading it back), or COPY FAILED, in red, if
+/// it didn't get there.
+fn update_copy_buttons(
+    time: Res<Time>,
+    mut copied: ResMut<CopyFeedback>,
+    mut labels: Query<(&mut Text, &mut TextColor), With<CopyLabel>>,
+) {
     if copied.timer > 0.0 {
         copied.timer = (copied.timer - time.delta_secs()).max(0.0);
     }
-    let content = match (copied.timer > 0.0, copied.failed) {
-        (false, _) => "COPY",
-        (true, false) => "COPIED",
-        (true, true) => "NO CLIPBOARD",
+    let (content, color) = match (copied.timer > 0.0, copied.failed) {
+        (false, _) => ("COPY", TEXT),
+        (true, false) => ("COPIED", COPIED_COLOR),
+        (true, true) => ("COPY FAILED", ERROR),
     };
-    for mut text in &mut labels {
+    for (mut text, mut tint) in &mut labels {
         if text.0 != content {
             text.0 = content.into();
         }
+        tint.set_if_neq(TextColor(color));
     }
 }
 
@@ -1676,8 +2622,15 @@ fn update_status(
     color.set_if_neq(TextColor(tint));
 }
 
-fn back_on_escape(mut commands: Commands, keys: Res<ButtonInput<KeyCode>>, screen: Res<State<MenuScreen>>) {
-    if keys.just_pressed(KeyCode::Escape) && *screen.get() != MenuScreen::Main {
+/// ESC, or a gamepad's B, goes back a screen.
+fn back_on_escape(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    pads: Query<&Gamepad>,
+    screen: Res<State<MenuScreen>>,
+) {
+    let pressed = keys.just_pressed(KeyCode::Escape) || pads.iter().any(|p| p.just_pressed(GamepadButton::East));
+    if pressed && *screen.get() != MenuScreen::Main {
         commands.trigger(MenuCommand::Back);
     }
 }
@@ -1814,7 +2767,9 @@ fn fade_backdrop(
     mut sprites: Query<&mut Sprite, With<Backdrop>>,
 ) {
     let full = *state.get() == GameState::Lobby
-        || screen.is_some_and(|s| matches!(s.get(), MenuScreen::Loadout | MenuScreen::Perks | MenuScreen::Enemies));
+        || screen.is_some_and(|s| {
+            matches!(s.get(), MenuScreen::Loadout | MenuScreen::Perks | MenuScreen::Enemies)
+        });
     let tint = Color::WHITE.with_alpha(if full { 0.3 } else { 1.0 });
     for mut sprite in &mut sprites {
         if sprite.color != tint {
@@ -2009,8 +2964,16 @@ fn waiting_on(roster: &Roster) -> Option<String> {
     roster.label(roster.0.iter().position(|c| c.class.is_none())?)
 }
 
-fn lobby_screen(mut commands: Commands, assets: Res<AssetServer>, mode: Res<NetMode>) {
+fn lobby_screen(
+    mut commands: Commands,
+    assets: Res<AssetServer>,
+    mode: Res<NetMode>,
+    mut focus: ResMut<TreeFocus>,
+    mut message: ResMut<SkillMessage>,
+) {
     let hosting = matches!(*mode, NetMode::Host { .. });
+    focus.0 = None;
+    message.left = 0.0;
     commands
         .spawn((
             DespawnOnExit(GameState::Lobby),
@@ -2019,16 +2982,17 @@ fn lobby_screen(mut commands: Commands, assets: Res<AssetServer>, mode: Res<NetM
                 height: Val::Percent(100.0),
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
-                padding: UiRect::top(Val::Px(24.0)),
-                row_gap: Val::Px(12.0),
+                padding: UiRect::top(Val::Px(18.0)),
+                row_gap: Val::Px(10.0),
                 ..default()
             },
         ))
         .with_children(|parent| {
-            parent.spawn(label("CREW LOBBY", 28.0, GOLD));
+            // The title and the room code share a line, to leave room for the loadout.
             parent
                 .spawn(Node { column_gap: Val::Px(12.0), align_items: AlignItems::Baseline, ..default() })
                 .with_children(|row| {
+                    row.spawn((label("CREW LOBBY", 28.0, GOLD), Node { margin: UiRect::right(Val::Px(16.0)), ..default() }));
                     row.spawn((LobbyInfo, label("", 15.0, DIM)));
                     copyable_code(row, (LobbyCode, label("", 24.0, GOLD)));
                 });
@@ -2053,7 +3017,10 @@ fn lobby_screen(mut commands: Commands, assets: Res<AssetServer>, mode: Res<NetM
                         ));
                     }
                 });
-            loadout_cards(parent, &assets);
+            // The same loadout as the main menu's, on the multiplayer progression.
+            class_cards(parent, &assets, true);
+            tabbed_loadout(parent, &assets);
+            parent.spawn((SkillMessageText, label("", 15.0, GOLD), TextLayout::no_wrap(), Node { min_height: Val::Px(18.0), ..default() }));
             parent
                 .spawn(Node { column_gap: Val::Px(16.0), align_items: AlignItems::Center, ..default() })
                 .with_children(|buttons| {
@@ -2063,7 +3030,9 @@ fn lobby_screen(mut commands: Commands, assets: Res<AssetServer>, mode: Res<NetM
                     } else {
                         buttons.spawn((button("JOIN RUN", MenuCommand::JoinRun), LobbyButton::JoinRun));
                     }
-                    buttons.spawn(button(if hosting { "CLOSE ROOM" } else { "LEAVE CREW" }, MenuCommand::Leave));
+                    // ESC takes two presses to leave (see `leave_on_escape`).
+                    let leave = if hosting { "CLOSE ROOM" } else { "LEAVE CREW" };
+                    buttons.spawn(keyed_button(leave, MenuCommand::Leave, "ESC", "SELECT"));
                 });
             parent.spawn((LobbyHint, label("", 15.0, DIM)));
             parent.spawn(status_line());
@@ -2391,6 +3360,38 @@ mod tests {
     fn tab_reaches_the_name_last() {
         assert!(FieldKind::Port < FieldKind::Name);
         assert!(FieldKind::Code < FieldKind::Name);
+    }
+
+    #[test]
+    fn a_stat_shows_how_far_a_rank_moved_it() {
+        assert_eq!(stat_delta("38%", "46%").as_deref(), Some("+8%"));
+        assert_eq!(stat_delta("42%", "35%").as_deref(), Some("-7%"));
+        assert_eq!(stat_delta("+0.35s", "+0.50s").as_deref(), Some("+0.15s"));
+        assert_eq!(stat_delta("25 HP", "33 HP").as_deref(), Some("+8"));
+        assert_eq!(stat_delta("24s", "23s").as_deref(), Some("-1s"));
+        assert_eq!(stat_delta("4.0s", "4.4s").as_deref(), Some("+0.4s"));
+        assert_eq!(stat_delta("58", "58"), None);
+        assert_eq!(stat_delta("lots", "more"), None);
+    }
+
+    #[test]
+    fn the_loadout_tabs_go_round() {
+        assert_eq!(LoadoutTab::default(), LoadoutTab::Abilities);
+        assert_eq!(LoadoutTab::Abilities.step(1), LoadoutTab::Guns);
+        assert_eq!(LoadoutTab::Skills.step(1), LoadoutTab::Abilities);
+        assert_eq!(LoadoutTab::Abilities.step(-1), LoadoutTab::Skills);
+    }
+
+    #[test]
+    fn every_skill_path_lines_its_numbers_up_rank_to_rank() {
+        // What the menu leans on to colour a rank's gains: each stat of the
+        // next rank has its match in this one, or is new.
+        for path in SkillPath::ALL {
+            for rank in 0..path.max_rank() {
+                let stats = |r| path.describe_parts(r).into_iter().filter(|p| p.stat).count();
+                assert!(stats(rank) <= stats(rank + 1), "{path:?} {rank}");
+            }
+        }
     }
 
     #[test]

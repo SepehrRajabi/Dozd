@@ -27,12 +27,13 @@ use crate::enemies::{AiState, Enemy, EnemyLook};
 use crate::mission::{Alarm, Fate, Settlement};
 use crate::net::{HOST_ID, NetMode, PlayerInput, StartSession};
 use crate::player::{Controls, CrewSize, PirateStatus, Player};
+use crate::skills::{SkillPath, SkillRanks};
 use crate::room::{DECKS, FlowField, Heist, NextSeed, RoomGrid, TILE};
 use crate::vault::{VAULT_REACH, Vault};
 use crate::{GamePlugins, GameState, Rng};
 
 const USAGE: &str = "usage: dozd headless [--seed N] [--runs N] [--crew 1-8] [--class gunner|engineer|bulwark|hacker|doctor|mixed] \
-                      [--passive NAME] [--active NAME] [--bot random|idle] [--boss hands|stalker|brute|prism|mixed] [--time SECS] [--hz N] [--csv] [--quiet] [--trace]";
+                      [--passive NAME] [--active NAME] [--skill PATH=RANK]... [--bot random|idle] [--boss hands|stalker|brute|prism|mixed] [--time SECS] [--hz N] [--csv] [--quiet] [--trace]";
 // Column docs: tools/README.md. Keep these headers in sync with that table.
 const CSV_HEADER: &str = "class,run,seed,ending,extracted,left_early,dead,still_in,deck,decks,credits,payout,\
                           pool,bonus,bars_silver,bars_gold,bars_platinum,kills,alarm,seconds,pirates,\
@@ -126,6 +127,9 @@ pub struct Config {
     /// Abilities for the bots whose class has them; the rest keep their defaults.
     pub passive: Option<Passive>,
     pub active: Option<Active>,
+    /// Skill ranks for the bots whose class has those paths, e.g. from
+    /// `--skill reflect=6`; nobody has any otherwise.
+    pub skills: SkillRanks,
     pub bot: BotKind,
     /// Every deck's vault guardian; `None` lets the kinds take turns as usual.
     pub boss: Option<KeeperKind>,
@@ -153,6 +157,7 @@ impl Config {
             class: None,
             passive: None,
             active: None,
+            skills: SkillRanks::default(),
             bot: BotKind::Random,
             boss: None,
             time_limit: 600.0,
@@ -192,6 +197,13 @@ impl Config {
                 "--active" => {
                     let raw = value()?;
                     config.active = Some(Active::parse(raw).ok_or_else(|| bad(raw))?);
+                }
+                "--skill" => {
+                    let raw = value()?;
+                    let (path, rank) = raw.split_once('=').ok_or_else(|| bad(raw))?;
+                    let path = SkillPath::parse(path).ok_or_else(|| bad(raw))?;
+                    let rank: u8 = rank.parse().ok().filter(|&r| r <= path.max_rank()).ok_or_else(|| bad(raw))?;
+                    config.skills.set(path, rank);
                 }
                 "--bot" => {
                     let raw = value()?;
@@ -244,6 +256,7 @@ impl Config {
             if let Some(active) = self.active.filter(|a| a.class() == loadout.class) {
                 loadout.set_active(active);
             }
+            loadout.skills = self.skills.clone().sanitized(loadout.class);
             loadout
         };
         Loadouts((0..self.crew as usize).map(|i| (HOST_ID + i as u64, loadout(i))).collect())
