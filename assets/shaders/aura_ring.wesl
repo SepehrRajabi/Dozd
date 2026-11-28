@@ -2,17 +2,17 @@
 // sides and a faint glow rising toward it from inside, worked out per world
 // pixel so it stays as crisp as the sprites, cut to an arc when rings share it.
 
-#import bevy_sprite::{
-    mesh2d_vertex_output::VertexOutput,
-    mesh2d_view_bindings::view,
-}
+import bevy_sprite_render::mesh2d::{
+    vertex_output::VertexOutput,
+    view_bindings::view,
+};
 
-#ifdef TONEMAP_IN_SHADER
-#import bevy_core_pipeline::tonemapping
-#endif
-#ifdef SRGB_OUTPUT
-#import bevy_render::color_operations::linear_to_srgb
-#endif
+@if(TONEMAP_IN_SHADER)
+import bevy_core_pipeline::tonemapping;
+@if(SRGB_OUTPUT)
+import bevy_render::color_operations::linear_to_srgb;
+@if(OKLAB_OUTPUT)
+import bevy_render::color_operations::linear_rgb_to_oklab;
 
 struct RingParams {
     color: vec4<f32>,
@@ -23,7 +23,7 @@ struct RingParams {
     sweep: f32,
 };
 
-@group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> ring: RingParams;
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> ring: RingParams;
 
 const TAU: f32 = 6.28318530718;
 
@@ -50,11 +50,11 @@ fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     var color = vec4(ring.color.rgb, ring.color.a * alpha);
-#ifdef TONEMAP_IN_SHADER
+@if(TONEMAP_IN_SHADER)
     color = tonemapping::tone_mapping(color, view.color_grading);
-#endif
-#ifdef SRGB_OUTPUT
+@if(SRGB_OUTPUT)
     color = vec4(linear_to_srgb(color.rgb), color.a);
-#endif
+@if(OKLAB_OUTPUT)
+    color = vec4(linear_rgb_to_oklab(color.rgb), color.a);
     return color;
 }

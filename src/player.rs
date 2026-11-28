@@ -447,7 +447,7 @@ pub fn impostor(id: u64, crew: &CrewSize, players: impl IntoIterator<Item = u64>
 /// Turns away, as soon as they connect, clients whose id is already spoken for
 /// (see `impostor`).
 fn refuse_impostors(
-    add: On<Add, ConnectedClient>,
+    add: On<Add<ConnectedClient>>,
     mut commands: Commands,
     ids: Query<&NetworkId>,
     crew: Res<CrewSize>,
@@ -470,7 +470,7 @@ fn sender(client_id: &ClientId, ids: &Query<(&NetworkId, Has<Refused>)>) -> Opti
 }
 
 fn on_client_joined(
-    add: On<Add, AuthorizedClient>,
+    add: On<Add<AuthorizedClient>>,
     mut commands: Commands,
     ids: Query<&NetworkId, Without<Refused>>,
     loadouts: Res<Loadouts>,
@@ -582,7 +582,7 @@ fn receive_take_part(
 }
 
 fn on_client_left(
-    remove: On<Remove, ConnectedClient>,
+    remove: On<Remove<ConnectedClient>>,
     mut commands: Commands,
     ids: Query<&NetworkId, Without<Refused>>,
     mut loadouts: ResMut<Loadouts>,
@@ -606,7 +606,7 @@ fn on_client_left(
 
 /// Adds sprites and local-only bits to a pirate, whether spawned here or replicated.
 fn dress_player(
-    add: On<Add, Player>,
+    add: On<Add<Player>>,
     mut commands: Commands,
     assets: Res<AssetServer>,
     local: Res<LocalId>,

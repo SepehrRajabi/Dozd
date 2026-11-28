@@ -452,7 +452,7 @@ fn dim(color: Srgba, amount: f32) -> Srgba {
 }
 
 /// Dressed hidden: `hide_boss` shows it once the camera is in its room.
-fn dress_keeper(add: On<Add, Keeper>, mut commands: Commands, assets: Res<AssetServer>, keepers: Query<&Keeper>) {
+fn dress_keeper(add: On<Add<Keeper>>, mut commands: Commands, assets: Res<AssetServer>, keepers: Query<&Keeper>) {
     let Ok(keeper) = keepers.get(add.entity) else { return };
     // The prism floats higher, its shadow well below it.
     let shadow = if keeper.kind == KeeperKind::Prism { -11.0 } else { -9.0 };
@@ -469,7 +469,7 @@ fn dress_keeper(add: On<Add, Keeper>, mut commands: Commands, assets: Res<AssetS
 
 /// Gives the brute its animated body and glow, from its sheets.
 fn dress_brute_body(
-    add: On<Add, BruteLook>,
+    add: On<Add<BruteLook>>,
     mut commands: Commands,
     assets: Res<AssetServer>,
     mut layouts: ResMut<Assets<TextureAtlasLayout>>,
@@ -499,7 +499,7 @@ fn dress_brute_body(
 /// Gives the prism its rig: two halves over its heart, the aegis bubble and
 /// the mirror panes (hidden until it raises them), and the ring showing its
 /// arcs' reach; and, in world space, the marks for where it blinks to.
-fn dress_prism(add: On<Add, PrismLook>, mut commands: Commands, assets: Res<AssetServer>) {
+fn dress_prism(add: On<Add<PrismLook>>, mut commands: Commands, assets: Res<AssetServer>) {
     let sprite = |image: &str| Sprite::from_image(assets.load(image.to_string()));
     commands.entity(add.entity).with_children(|parent| {
         parent.spawn((
@@ -531,7 +531,7 @@ fn dress_prism(add: On<Add, PrismLook>, mut commands: Commands, assets: Res<Asse
         });
 }
 
-fn dress_hand(add: On<Add, KeeperHand>, mut commands: Commands, assets: Res<AssetServer>) {
+fn dress_hand(add: On<Add<KeeperHand>>, mut commands: Commands, assets: Res<AssetServer>) {
     commands.entity(add.entity).insert(Visibility::Hidden).with_children(|parent| {
         parent.spawn((
             Sprite::from_image(assets.load("sprites/shadow.png")),
@@ -553,7 +553,7 @@ fn dress_hand(add: On<Add, KeeperHand>, mut commands: Commands, assets: Res<Asse
     });
 }
 
-fn dress_beam(add: On<Add, KeeperBeam>, mut commands: Commands, assets: Res<AssetServer>) {
+fn dress_beam(add: On<Add<KeeperBeam>>, mut commands: Commands, assets: Res<AssetServer>) {
     // Not `Level`: on a client the boss can arrive before its deck is built,
     // and building it clears `Level` entities. It goes when its boss does.
     commands
@@ -1070,7 +1070,7 @@ fn draw_beams(
     }
 }
 
-fn dress_marks(add: On<Add, StalkerLook>, mut commands: Commands, assets: Res<AssetServer>) {
+fn dress_marks(add: On<Add<StalkerLook>>, mut commands: Commands, assets: Res<AssetServer>) {
     // Not `Level`: on a client the boss can arrive before its deck is built,
     // and building it clears `Level` entities. It goes when its boss does.
     commands
@@ -1394,7 +1394,7 @@ fn draw_routes(
     }
 }
 
-fn dress_lane(add: On<Add, StalkerLook>, mut commands: Commands) {
+fn dress_lane(add: On<Add<StalkerLook>>, mut commands: Commands) {
     // Not `Level`: on a client the boss can arrive before its deck is built,
     // and building it clears `Level` entities. It goes when its boss does.
     commands
@@ -1507,7 +1507,7 @@ fn draw_lane(
     }
 }
 
-fn dress_brute(add: On<Add, BruteLook>, mut commands: Commands, assets: Res<AssetServer>) {
+fn dress_brute(add: On<Add<BruteLook>>, mut commands: Commands, assets: Res<AssetServer>) {
     let disc = assets.load("sprites/fx/explosion.png");
     let ring = assets.load("sprites/fx/shock_ring.png");
     // Not `Level`: on a client the boss can arrive before its deck is built,

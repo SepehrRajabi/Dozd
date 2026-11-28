@@ -21,7 +21,7 @@ rows of cargo to hide behind or a grid of columns.
 Every deck's main room holds a vault, and the deeper it is, the richer:
 
 | Deck | Vault | Bars | Each | Total |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | 1 | Silver | 24 | 150 cr | 3,600 cr |
 | 2 | Gold | 32 | 310 cr | 9,920 cr |
 | 3 | Platinum | 40 | 560 cr | 22,400 cr |

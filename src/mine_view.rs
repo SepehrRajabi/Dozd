@@ -49,7 +49,7 @@ struct MineRing;
 
 /// Dresses a planted mine. Everything hangs off children, so the replicated
 /// `Transform` is never touched.
-fn dress_mine(add: On<Add, LeechMine>, mut commands: Commands, assets: Res<AssetServer>) {
+fn dress_mine(add: On<Add<LeechMine>>, mut commands: Commands, assets: Res<AssetServer>) {
     commands.entity(add.entity).insert((MineClock::default(), Visibility::default())).with_children(|parent| {
         parent.spawn((
             MineRing,

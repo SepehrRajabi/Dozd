@@ -4,7 +4,10 @@ use std::net::{IpAddr, SocketAddr};
 use bevy::app::AppExit;
 use bevy::clipboard::Clipboard;
 use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
+use bevy::ui::Pressed;
+use bevy::ui_widgets::{Activate, Button};
 use bevy::window::{CursorOptions, PrimaryWindow};
 
 use crate::abilities::{Active, Passive};
@@ -57,6 +60,9 @@ impl Plugin for MenuPlugin {
             .init_resource::<HostAddresses>()
             .init_resource::<CopyFeedback>()
             .add_observer(run_menu_command)
+            .add_observer(button_actions)
+            .add_observer(choice_actions)
+            .add_observer(focus_field)
             .add_systems(Startup, spawn_session_hud)
             .add_systems(OnEnter(GameState::Menu), (spawn_backdrop, show_cursor))
             .add_systems(OnExit(GameState::Menu), hide_cursor)
@@ -87,7 +93,6 @@ impl Plugin for MenuPlugin {
                 Update,
                 (
                     button_styles,
-                    button_actions,
                     update_status,
                     fit_menus,
                     hold_camera,
@@ -95,7 +100,7 @@ impl Plugin for MenuPlugin {
                     fade_backdrop,
                     update_copy_buttons,
                     dress_backdrop_pirate.run_if(resource_changed::<LocalLoadout>),
-                    (choice_actions, style_choices, show_ability_choices, update_slot_count).chain(),
+                    (style_choices, show_ability_choices, update_slot_count).chain(),
                 )
                     .run_if(in_state(GameState::Menu).or_else(in_state(GameState::Lobby))),
             )
@@ -528,6 +533,7 @@ fn screen_root(commands: &mut Commands, assets: &AssetServer, screen: MenuScreen
 fn button(label: &str, command: MenuCommand) -> impl Bundle {
     (
         Button,
+        Hovered::default(),
         command,
         Node {
             width: Val::Px(320.0),
@@ -550,9 +556,10 @@ fn label(text: impl Into<String>, size: f32, color: Color) -> impl Bundle {
 /// A big room code to read out, which copies itself when clicked, and the
 /// small COPY button beside it doing the same.
 fn copyable_code(row: &mut ChildSpawnerCommands, code: impl Bundle) {
-    row.spawn((code, Button, MenuCommand::CopyCode));
+    row.spawn((code, Button, Hovered::default(), MenuCommand::CopyCode));
     row.spawn((
         Button,
+        Hovered::default(),
         MenuCommand::CopyCode,
         Node {
             padding: UiRect::axes(Val::Px(10.0), Val::Px(3.0)),
@@ -607,7 +614,6 @@ fn text_field(
     ];
     (
         field,
-        Interaction::default(),
         Node {
             width: Val::Px(width),
             height: Val::Px(44.0),
@@ -723,6 +729,7 @@ fn settings_screen(mut commands: Commands, assets: Res<AssetServer>, settings: R
 fn setting_row(setting: Setting, name: &str, value: &str) -> impl Bundle {
     (
         Button,
+        Hovered::default(),
         MenuCommand::Toggle(setting),
         Node {
             width: Val::Px(440.0),
@@ -865,6 +872,7 @@ fn loadout_cards(parent: &mut ChildSpawnerCommands, assets: &AssetServer) {
             classes
                 .spawn((
                     Button,
+                    Hovered::default(),
                     Choice::Class(class),
                     card(196.0, 150.0, FlexDirection::Column),
                     BackgroundColor(BUTTON),
@@ -897,6 +905,7 @@ fn loadout_cards(parent: &mut ChildSpawnerCommands, assets: &AssetServer) {
             let ability = |choice: Choice, name: &'static str, details: &'static str, color: Color| {
                 (
                     Button,
+                    Hovered::default(),
                     choice,
                     Node {
                         align_items: AlignItems::FlexStart,
@@ -926,6 +935,7 @@ fn loadout_cards(parent: &mut ChildSpawnerCommands, assets: &AssetServer) {
             let stats = gun.stats();
             guns.spawn((
                 Button,
+                Hovered::default(),
                 Choice::Gun(gun),
                 card(280.0, 60.0, FlexDirection::Row),
                 BackgroundColor(BUTTON),
@@ -1167,27 +1177,42 @@ fn codex_screen(
 // Interaction
 // ---------------------------------------------------------------------------
 
+/// Restyles a button only when the pointer comes, goes, presses or lets go,
+/// so other systems can tint a button between times.
 fn button_styles(
-    mut buttons: Query<
-        (&Interaction, &mut BackgroundColor, &mut BorderColor),
-        (Changed<Interaction>, With<Button>, Without<Choice>),
-    >,
+    mut released: RemovedComponents<Pressed>,
+    touched: Query<Entity, (Or<(Changed<Hovered>, Added<Pressed>)>, With<Button>, Without<Choice>)>,
+    mut buttons: Query<(&Hovered, Has<Pressed>, &mut BackgroundColor, &mut BorderColor), (With<Button>, Without<Choice>)>,
 ) {
-    for (interaction, mut background, mut border) in &mut buttons {
-        let (bg, edge) = match interaction {
-            Interaction::Pressed => (BUTTON_PRESSED, GOLD),
-            Interaction::Hovered => (BUTTON_HOVER, GOLD),
-            Interaction::None => (BUTTON, GOLD_FAINT),
+    let touched: Vec<Entity> = touched.iter().chain(released.read()).collect();
+    for entity in touched {
+        let Ok((hovered, pressed, mut background, mut border)) = buttons.get_mut(entity) else { continue };
+        let (bg, edge) = match (pressed, hovered.get()) {
+            (true, _) => (BUTTON_PRESSED, GOLD),
+            (false, true) => (BUTTON_HOVER, GOLD),
+            (false, false) => (BUTTON, GOLD_FAINT),
         };
         background.0 = bg;
         *border = BorderColor::all(edge);
     }
 }
 
-fn button_actions(mut commands: Commands, buttons: Query<(&Interaction, &MenuCommand), Changed<Interaction>>) {
-    for (interaction, command) in &buttons {
-        if *interaction == Interaction::Pressed {
-            commands.trigger(*command);
+/// A click on a menu button runs its command.
+fn button_actions(activate: On<Activate>, mut commands: Commands, buttons: Query<&MenuCommand>) {
+    if let Ok(command) = buttons.get(activate.entity) {
+        commands.trigger(*command);
+    }
+}
+
+/// A press on a text field gives it the typing, with the caret at the end.
+fn focus_field(press: On<PointerPress>, mut fields: Query<(Entity, &mut TextField)>) {
+    if press.button != PointerButton::Primary || !fields.contains(press.entity) {
+        return;
+    }
+    for (entity, mut field) in &mut fields {
+        field.focused = entity == press.entity;
+        if field.focused {
+            field.end();
         }
     }
 }
@@ -1334,7 +1359,8 @@ fn taken_by(roster: &Roster, class: PirateClass, me: u64) -> Option<String> {
 }
 
 fn choice_actions(
-    choices: Query<(&Interaction, &Choice), Changed<Interaction>>,
+    activate: On<Activate>,
+    choices: Query<&Choice>,
     state: Res<State<GameState>>,
     local: Res<LocalId>,
     roster: Option<Single<&Roster>>,
@@ -1346,15 +1372,12 @@ fn choice_actions(
         let roster = roster.as_deref().filter(|_| *state.get() == GameState::Lobby)?;
         taken_by(roster, class, local.0)
     };
-    for (interaction, choice) in &choices {
-        if *interaction != Interaction::Pressed {
-            continue;
-        }
+    if let Ok(choice) = choices.get(activate.entity) {
         let loadout = &mut loadout.0;
         notice.0 = match *choice {
             Choice::Class(class) if let Some(name) = taken(class) => {
                 notice.0 = Some(format!("{name} already plays the {}", class.name()));
-                continue;
+                return;
             }
             Choice::Class(class) => {
                 loadout.set_class(class);
@@ -1386,7 +1409,7 @@ fn style_choices(
     state: Res<State<GameState>>,
     local: Res<LocalId>,
     roster: Option<Single<&Roster>>,
-    mut cards: Query<(&Interaction, &Choice, &mut BackgroundColor, &mut BorderColor)>,
+    mut cards: Query<(&Hovered, Has<Pressed>, &Choice, &mut BackgroundColor, &mut BorderColor)>,
     mut badges: Query<(&SlotBadge, &mut Text), Without<ClassNote>>,
     mut notes: Query<(&ClassNote, &mut Text, &mut TextColor)>,
 ) {
@@ -1406,7 +1429,7 @@ fn style_choices(
     }
 
     let loadout = &loadout.0;
-    for (interaction, choice, mut background, mut border) in &mut cards {
+    for (hovered, pressed, choice, mut background, mut border) in &mut cards {
         let chosen = match *choice {
             Choice::Class(class) => loadout.class == class && taken(class).is_none(),
             Choice::Passive(passive) => loadout.passive == passive,
@@ -1414,12 +1437,12 @@ fn style_choices(
             Choice::Gun(gun) => loadout.guns.contains(&gun),
         };
         let taken = matches!(*choice, Choice::Class(class) if taken(class).is_some());
-        let (bg, edge) = match (interaction, chosen) {
+        let (bg, edge) = match (pressed, chosen, hovered.get()) {
             _ if taken => (Color::srgb(0.04, 0.04, 0.07), Color::NONE),
-            (Interaction::Pressed, _) => (BUTTON_PRESSED, GOLD),
-            (_, true) => (Color::srgb(0.2, 0.16, 0.07), GOLD),
-            (Interaction::Hovered, false) => (BUTTON_HOVER, GOLD_FAINT),
-            (Interaction::None, false) => (BUTTON, Color::NONE),
+            (true, _, _) => (BUTTON_PRESSED, GOLD),
+            (false, true, _) => (Color::srgb(0.2, 0.16, 0.07), GOLD),
+            (false, false, true) => (BUTTON_HOVER, GOLD_FAINT),
+            (false, false, false) => (BUTTON, Color::NONE),
         };
         background.set_if_neq(BackgroundColor(bg));
         border.set_if_neq(BorderColor::all(edge));
@@ -1479,18 +1502,8 @@ fn edit_fields(
     mut keys: MessageReader<KeyboardInput>,
     held: Res<ButtonInput<KeyCode>>,
     mut clipboard: Option<ResMut<Clipboard>>,
-    mut fields: Query<(&mut TextField, Ref<Interaction>)>,
+    mut fields: Query<&mut TextField>,
 ) {
-    // A click gives that field the typing, with the caret at the end.
-    let clicked = fields.iter().find(|(_, i)| i.is_changed() && **i == Interaction::Pressed).map(|(f, _)| f.kind);
-    if let Some(clicked) = clicked {
-        for (mut field, _) in &mut fields {
-            field.focused = field.kind == clicked;
-            if field.focused {
-                field.end();
-            }
-        }
-    }
     // Cmd on a Mac, Ctrl elsewhere; either works everywhere.
     let command = held.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::SuperLeft, KeyCode::SuperRight]);
     for key in keys.read() {
@@ -1499,20 +1512,20 @@ fn edit_fields(
         }
         if key.logical_key == Key::Tab {
             // To the next field, or the one before with Shift.
-            let mut kinds: Vec<FieldKind> = fields.iter().map(|(f, _)| f.kind).collect();
+            let mut kinds: Vec<FieldKind> = fields.iter().map(|f| f.kind).collect();
             kinds.sort();
-            let Some(at) = fields.iter().find(|(f, _)| f.focused).and_then(|(f, _)| kinds.iter().position(|k| *k == f.kind))
+            let Some(at) = fields.iter().find(|f| f.focused).and_then(|f| kinds.iter().position(|k| *k == f.kind))
             else {
                 continue;
             };
             let back = held.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
             let next = kinds[if back { at + kinds.len() - 1 } else { at + 1 } % kinds.len()];
-            for (mut field, _) in &mut fields {
+            for mut field in &mut fields {
                 field.focused = field.kind == next;
             }
             continue;
         }
-        let Some((mut field, _)) = fields.iter_mut().find(|(f, _)| f.focused) else { continue };
+        let Some(mut field) = fields.iter_mut().find(|f| f.focused) else { continue };
         match &key.logical_key {
             // Shortcuts, never letters: Cmd+V would otherwise type a "v".
             Key::Character(text) if command => {

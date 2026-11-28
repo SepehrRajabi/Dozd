@@ -123,7 +123,7 @@ pub fn spawn_loot(commands: &mut Commands, kind: LootKind, pos: Vec2) {
 }
 
 fn dress_loot(
-    add: On<Add, LootKind>,
+    add: On<Add<LootKind>>,
     mut commands: Commands,
     assets: Res<AssetServer>,
     loot: Query<(&LootKind, &Transform)>,

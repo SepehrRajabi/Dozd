@@ -272,7 +272,7 @@ fn bars_shown(vault: &Vault, spots: u32) -> u32 {
 }
 
 /// Dresses a vault as a strongroom floor with its bars piled up on it.
-fn dress_vault(add: On<Add, Vault>, mut commands: Commands, assets: Res<AssetServer>, vaults: Query<&Vault>) {
+fn dress_vault(add: On<Add<Vault>>, mut commands: Commands, assets: Res<AssetServer>, vaults: Query<&Vault>) {
     let Ok(vault) = vaults.get(add.entity) else { return };
     let spots = pile_spots();
     let shown = bars_shown(vault, spots.len() as u32);
@@ -358,7 +358,7 @@ fn lift_bars(
 
 /// Gives every pirate a slim bar under their feet for pulling bars, in the
 /// vault's tier colour (see `draw_looting`).
-fn dress_looting(add: On<Add, Looting>, mut commands: Commands) {
+fn dress_looting(add: On<Add<Looting>>, mut commands: Commands) {
     commands.entity(add.entity).with_children(|parent| {
         parent.spawn((
             LootingBar { fill: false },

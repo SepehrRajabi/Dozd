@@ -220,7 +220,7 @@ pub fn spawn_pickup(commands: &mut Commands, kind: PerkKind, pos: Vec2) {
 }
 
 fn dress_pickup(
-    add: On<Add, PerkPickup>,
+    add: On<Add<PerkPickup>>,
     mut commands: Commands,
     assets: Res<AssetServer>,
     pickups: Query<(&PerkPickup, &Transform)>,
@@ -240,7 +240,7 @@ fn dress_pickup(
 }
 
 /// Gives every pirate (here or replicated) their shock ring, hidden until needed.
-fn dress_perks(add: On<Add, Perks>, mut commands: Commands) {
+fn dress_perks(add: On<Add<Perks>>, mut commands: Commands) {
     commands.entity(add.entity).with_child((
         ShockRing,
         AuraRing::new(SHOCK_RADIUS, 0.06),

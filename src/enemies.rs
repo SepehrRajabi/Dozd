@@ -456,7 +456,7 @@ fn spawn_guard(commands: &mut Commands, kind: EnemyKind, pos: Vec2, alerted: boo
     .id()
 }
 
-fn dress_enemy(add: On<Add, EnemyLook>, mut commands: Commands, assets: Res<AssetServer>, looks: Query<&EnemyLook>) {
+fn dress_enemy(add: On<Add<EnemyLook>>, mut commands: Commands, assets: Res<AssetServer>, looks: Query<&EnemyLook>) {
     let Ok(look) = looks.get(add.entity) else { return };
     commands
         .entity(add.entity)

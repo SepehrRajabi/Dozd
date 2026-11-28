@@ -7,7 +7,7 @@ edition = "2024"
 # Only the 2D and UI parts of Bevy: no 3D, glTF or audio to compile. This is
 # Bevy's "2d" and "ui" spelled out. On Linux, gamepads (`bevy_gilrs`) need
 # libudev to link: `tools/package.sh` stands one in for cross-builds.
-bevy = { version = "0.19.1", default-features = false, features = [
+bevy = { version = "0.20.1", default-features = false, features = [
     "default_app",
     "bevy_gilrs",
     "std",
@@ -29,8 +29,8 @@ bevy = { version = "0.19.1", default-features = false, features = [
     "picking",
     "serialize",
 ] }
-bevy_replicon = "0.44.3"
-bevy_replicon_renet = "0.20"
+bevy_replicon = "0.45.8"
+bevy_replicon_renet = "0.21"
 serde = { version = "1.0.229", features = ["derive"] }
 
 # Wayland's client library is found when the game starts, not linked in, so

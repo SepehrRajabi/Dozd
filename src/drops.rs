@@ -111,7 +111,7 @@ pub fn spawn_drops(commands: &mut Commands, rng: &mut Rng, pos: Vec2, drops: &[E
     }
 }
 
-fn dress_drop(add: On<Add, EnemyDrop>, mut commands: Commands, assets: Res<AssetServer>, drops: Query<(&EnemyDrop, &Transform)>) {
+fn dress_drop(add: On<Add<EnemyDrop>>, mut commands: Commands, assets: Res<AssetServer>, drops: Query<(&EnemyDrop, &Transform)>) {
     let Ok((drop, transform)) = drops.get(add.entity) else { return };
     let pos = transform.translation.truncate();
     commands.entity(add.entity).insert(Visibility::default()).with_children(|parent| {

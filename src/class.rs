@@ -1344,7 +1344,7 @@ fn run_leech_mines(
     }
 }
 
-fn dress_sentry(add: On<Add, Sentry>, mut commands: Commands, assets: Res<AssetServer>) {
+fn dress_sentry(add: On<Add<Sentry>>, mut commands: Commands, assets: Res<AssetServer>) {
     commands
         .entity(add.entity)
         .insert((Visibility::default(), Sprite::from_image(assets.load("sprites/sentry.png"))))
@@ -1413,7 +1413,7 @@ fn draw_sentries(
 }
 
 /// Draws the shield's curve as short strokes: a soft glow under a bright core.
-fn dress_riot_shield(add: On<Add, RiotShield>, mut commands: Commands) {
+fn dress_riot_shield(add: On<Add<RiotShield>>, mut commands: Commands) {
     commands.entity(add.entity).insert(Visibility::default()).with_children(|parent| {
         for (glow, width, z) in [(true, 5.0, 0.0), (false, 2.0, 0.1)] {
             for pair in riot_curve().windows(2) {
@@ -1455,7 +1455,7 @@ fn draw_riot_shields(
 
 /// The beam is drawn along the laser's own `x`: a soft glow under a white-hot
 /// core, and a flare where it hits.
-fn dress_laser(add: On<Add, Laser>, mut commands: Commands, assets: Res<AssetServer>) {
+fn dress_laser(add: On<Add<Laser>>, mut commands: Commands, assets: Res<AssetServer>) {
     commands.entity(add.entity).insert(Visibility::default()).with_children(|parent| {
         for (glow, z) in [(true, 0.0), (false, 0.1)] {
             parent.spawn((LaserPart { glow }, Sprite::from_color(LASER_COLOR, Vec2::ONE), Transform::from_xyz(0.0, 0.0, z)));
@@ -1566,7 +1566,7 @@ fn draw_hack_reticle(
 
 /// Gives every pirate a ward bubble, hidden until warded, and each Doctor and
 /// Hacker the ring that shows how far their passive reaches.
-fn dress_medic_auras(add: On<Add, Player>, mut commands: Commands, assets: Res<AssetServer>, players: Query<&Player>) {
+fn dress_medic_auras(add: On<Add<Player>>, mut commands: Commands, assets: Res<AssetServer>, players: Query<&Player>) {
     let Ok(player) = players.get(add.entity) else { return };
     commands.entity(add.entity).with_children(|parent| {
         parent.spawn((

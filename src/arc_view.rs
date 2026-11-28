@@ -59,7 +59,7 @@ struct ArcField {
 
 /// Gives a Conductor its ring: centred on it, not at `RING_AT` under its
 /// feet, because the line has to be where the damage stops.
-fn dress_conductor(add: On<Add, EnemyLook>, mut commands: Commands, looks: Query<&EnemyLook>) {
+fn dress_conductor(add: On<Add<EnemyLook>>, mut commands: Commands, looks: Query<&EnemyLook>) {
     let Ok(look) = looks.get(add.entity) else { return };
     if look.kind != EnemyKind::Conductor {
         return;

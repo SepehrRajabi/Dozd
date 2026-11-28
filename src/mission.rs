@@ -1456,7 +1456,7 @@ fn update_results_table(
     });
     let lines = stat_lines(crew.collect());
 
-    let shown: Vec<&StatRow> = rows.iter_many(children.into_iter().flatten()).collect();
+    let shown: Vec<&StatRow> = rows.iter_many(children.into_iter().flatten()).flatten().collect();
     let same = shown.len() == lines.len() && shown.iter().zip(&lines).all(|(row, line)| row.who == line.who());
     if !same {
         commands.entity(table).despawn_children();

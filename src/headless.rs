@@ -478,7 +478,7 @@ fn begin_run(commands: &mut Commands, config: &Config, run: u32) {
     commands.insert_resource(BotRng(Rng::new(seed ^ 0xB07B_07B0)));
 }
 
-fn count_kills(remove: On<Remove, Enemy>, health: Query<&Health>, mut batch: ResMut<Batch>) {
+fn count_kills(remove: On<Remove<Enemy>>, health: Query<&Health>, mut batch: ResMut<Batch>) {
     // Guards also go when a deck or run is cleared; only count the dead ones.
     if health.get(remove.entity).is_ok_and(Health::is_dead) {
         batch.kills += 1;

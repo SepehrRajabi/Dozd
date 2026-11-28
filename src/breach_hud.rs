@@ -56,7 +56,7 @@ struct GateLock;
 #[derive(Component)]
 struct GateLabel;
 
-fn dress_breach(add: On<Add, Breach>, mut commands: Commands, assets: Res<AssetServer>, breaches: Query<&Breach>) {
+fn dress_breach(add: On<Add<Breach>>, mut commands: Commands, assets: Res<AssetServer>, breaches: Query<&Breach>) {
     let Ok(breach) = breaches.get(add.entity) else { return };
     commands.entity(add.entity).insert(Visibility::default()).with_children(|parent| {
         parent.spawn((

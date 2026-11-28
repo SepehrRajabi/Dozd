@@ -445,7 +445,8 @@ fn draw_meters(
         let trail = if trail - frac < 0.001 { frac } else { trail };
         meter.bypass_change_detection().trail = trail;
         let mut parts = parts.iter_many_mut(children);
-        while let Some((mut node, mut color, is_trail)) = parts.fetch_next() {
+        while let Some(part) = parts.fetch_next() {
+            let Ok((mut node, mut color, is_trail)) = part else { continue };
             let (width, tint) = if is_trail {
                 (trail, Color::srgba(1.0, 0.95, 0.85, 0.55))
             } else {

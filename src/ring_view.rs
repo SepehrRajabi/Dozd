@@ -1,6 +1,6 @@
 //! The soft rings drawn on the floor around someone: how far a class aura
 //! reaches, a perk's field, or a Conductor's. Each is a thin pixel line with a
-//! faint glow rising toward it from inside, drawn by `shaders/aura_ring.wgsl`.
+//! faint glow rising toward it from inside, drawn by `shaders/aura_ring.wesl`.
 //! Rings of a pirate's that share a radius split the circle into equal arcs,
 //! one each, and spin together so every one of them still shows.
 
@@ -66,7 +66,7 @@ struct RingParams {
 
 impl Material2d for RingMaterial {
     fn fragment_shader() -> ShaderRef {
-        "shaders/aura_ring.wgsl".into()
+        "shaders/aura_ring.wesl".into()
     }
 
     fn alpha_mode(&self) -> AlphaMode2d {
@@ -80,7 +80,7 @@ fn quad_size(radius: f32) -> f32 {
 }
 
 fn dress_ring(
-    add: On<Add, AuraRing>,
+    add: On<Add<AuraRing>>,
     mut commands: Commands,
     rings: Query<&AuraRing>,
     mut meshes: ResMut<Assets<Mesh>>,

@@ -525,7 +525,7 @@ fn end_session(
     }
     notice.0.clone_from(&end.0);
     // `if_neq`: a failed join ends the session while already in the menu.
-    NextState::set_if_neq(&mut *next_state, GameState::Menu);
+    NextState::set_if_different(&mut *next_state, GameState::Menu);
 }
 
 /// Leaves the run for the lobby (see `DropOut`). Only from a run or its
@@ -553,7 +553,7 @@ fn drop_out(
             // lobby even while the host hasn't taken its pirate out yet.
             sitting_out.0 = true;
             commands.write_message(TakePart(false));
-            NextState::set_if_neq(&mut *next_state, GameState::Lobby);
+            NextState::set_if_different(&mut *next_state, GameState::Lobby);
         }
     }
 }

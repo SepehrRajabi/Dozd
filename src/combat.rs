@@ -343,7 +343,7 @@ pub fn spawn_nova(commands: &mut Commands, orb: NovaOrb, pos: Vec2, scale: f32) 
 #[derive(Component)]
 struct Spin(f32);
 
-fn dress_projectile(add: On<Add, ProjectileLook>, mut commands: Commands, assets: Res<AssetServer>, looks: Query<&ProjectileLook>) {
+fn dress_projectile(add: On<Add<ProjectileLook>>, mut commands: Commands, assets: Res<AssetServer>, looks: Query<&ProjectileLook>) {
     let Ok(look) = looks.get(add.entity) else { return };
     let sprite = Sprite::from_image(assets.load(look.sprite()));
     let spin = match look {
