@@ -60,7 +60,7 @@ impl LastDevice {
             "SPACE" => "A",
             "LMB" => "RT",
             "R" => "X",
-            "1-4" => "LB/RB",
+            "1-4" | "WHEEL" => "LB/RB",
             "Q" => "LT",
             "E" => "Y",
             "ESC" => "SELECT",
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn every_key_hint_has_a_gamepad_button() {
-        for key in ["WASD", "SPACE", "LMB", "R", "1-4", "Q", "E", "ESC", "Y", "N", "ENTER"] {
+        for key in ["WASD", "SPACE", "LMB", "R", "1-4", "WHEEL", "Q", "E", "ESC", "Y", "N", "ENTER"] {
             assert_eq!(LastDevice::Keys.glyph(key), key);
             assert_ne!(LastDevice::Pad.glyph(key), key, "{key} has no gamepad button");
         }

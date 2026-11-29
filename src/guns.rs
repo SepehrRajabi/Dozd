@@ -491,7 +491,7 @@ fn can_act(player: &Player, health: &Health) -> bool {
     player.status == PirateStatus::Active && !health.is_dead()
 }
 
-fn switch_gun(mut players: Query<(&Player, &Health, &Controls, &mut Arsenal)>) {
+pub(crate) fn switch_gun(mut players: Query<(&Player, &Health, &Controls, &mut Arsenal)>) {
     for (player, health, controls, mut arsenal) in &mut players {
         if !can_act(player, health) {
             continue;

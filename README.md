@@ -97,6 +97,45 @@ sends a wave straight away, and every bar after raises the alarm a little.
 
 The lift down only goes once the whole crew still in the heist is aboard.
 
+### Fixtures
+
+Two kinds of fixture stand around each deck, never in the room you arrive in
+or the vault room. Both are paid for out of the haul you're carrying, so
+everything you spend is gone from what you take home.
+
+- **Vending machines:** one per deck, two on the last. Each holds every perk,
+  and its screen cycles through them.
+  - Stand beside a ready machine and a menu of all six perks opens, with their
+    prices.
+  - The mouse wheel (LB/RB on a pad) moves the selection instead of switching
+    guns. Your choice is remembered from one machine to the next.
+  - E (Y on a pad) buys the selected perk, which works exactly like picking it
+    up.
+  - The machine then restocks for 45 s for the whole crew, with the seconds
+    left on its dark screen.
+
+  | Perk | Deck 1 | Deck 2 | Deck 3 |
+  | --- | --- | --- | --- |
+  | Resupply | 400 cr | 600 cr | 800 cr |
+  | Recharge | 500 cr | 750 cr | 1,000 cr |
+  | Nano Patch | 600 cr | 900 cr | 1,200 cr |
+  | Overdrive, Shock Field | 700 cr | 1,050 cr | 1,400 cr |
+  | Cloak | 800 cr | 1,200 cr | 1,600 cr |
+
+- **Anti-matter containers:** two on the first deck, one more on each deck
+  below. Press E beside one to arm it for 500 cr (750 cr on deck 2, 1,000 cr
+  on deck 3).
+  - It blinks for 1.5 s while it primes, giving you time to get clear.
+  - Once primed, a ring shows how close a guard has to come. A guard inside
+    the ring sets it off.
+  - The blast reaches 88 px (5.5 tiles), dealing up to 420 damage, half that
+    at its edge. That's enough to kill any ordinary guard.
+  - It only hurts guards and bosses, and it's loud.
+  - Any other container the blast reaches goes off too, armed or not.
+  - A spent container stays where it was as a scorched shell.
+
+If loot is in reach as well, E takes the loot first.
+
 ## Getting out
 
 Every deck has a pad. Hold it for 15 s and the pirates standing on it get out;

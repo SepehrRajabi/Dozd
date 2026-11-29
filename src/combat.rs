@@ -455,6 +455,10 @@ pub enum FxKind {
     Zap(Vec2),
     /// A grenade going off.
     Explosion,
+    /// An anti-matter container going off: a far bigger blast.
+    Annihilation,
+    /// Floating "-N cr" after spending some of the haul.
+    Spend(u32),
 }
 
 /// Broadcasts an effect to every machine, including this one.
@@ -564,7 +568,24 @@ fn spawn_fx(fx: On<Fx>, mut commands: Commands, assets: Res<AssetServer>, mut rn
             }
             shake.add(0.25);
         }
-        FxKind::Popup(_) | FxKind::Perk(_) | FxKind::Ammo(..) => {
+        FxKind::Annihilation => {
+            commands.spawn((
+                Level,
+                Fade { age: 0.0, life: 0.55 },
+                Sprite {
+                    image: assets.load("sprites/fx/annihilation.png"),
+                    color: fx.color,
+                    ..default()
+                },
+                Transform::from_translation(fx.pos.extend(16.6)),
+            ));
+            for _ in 0..28 {
+                let offset = Vec2::from_angle(rng.unit() * std::f32::consts::TAU) * (6.0 + rng.unit() * 70.0);
+                spark(&mut commands, fx.pos + offset, 0.25 + rng.unit() * 0.45);
+            }
+            shake.add(0.8);
+        }
+        FxKind::Popup(_) | FxKind::Perk(_) | FxKind::Ammo(..) | FxKind::Spend(_) => {
             let text = match fx.kind {
                 FxKind::Perk(kind) => {
                     for i in 0..10 {
@@ -574,6 +595,7 @@ fn spawn_fx(fx: On<Fx>, mut commands: Commands, assets: Res<AssetServer>, mut rn
                     kind.name().to_string()
                 }
                 FxKind::Popup(credits) => format!("+{credits} cr"),
+                FxKind::Spend(credits) => format!("-{credits} cr"),
                 FxKind::Ammo(kind, rounds) => format!("+{rounds} {}", kind.short_name()),
                 _ => unreachable!(),
             };
@@ -880,7 +902,7 @@ fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
 
 /// What a blast or a nova orb's arc can reach: anyone with a hurtbox and
 /// health, some of them mirrors.
-type Blastable = (
+pub(crate) type Blastable = (
     &'static Team,
     &'static Hurtbox,
     &'static Transform,
@@ -893,7 +915,7 @@ type Blastable = (
 /// middle halving toward the edge, and throws them outward. The crew are safe
 /// behind a riot shield. Reports the hits as `owner`'s, if a pirate set it off.
 #[allow(clippy::too_many_arguments)]
-fn blast(
+pub(crate) fn blast(
     targets: &mut Query<Blastable, impl bevy::ecs::query::QueryFilter>,
     shields: &[[Vec2; RIOT_POINTS]],
     center: Vec2,

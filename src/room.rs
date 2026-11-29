@@ -11,6 +11,7 @@ use crate::challenge::Challenge;
 use crate::combat::{Health, Noise};
 use crate::deckgen::{self, Layout};
 use crate::enemies::{Enemy, EnemyKind, spawn_enemy};
+use crate::kiosk::{spawn_tank, spawn_vending};
 use crate::loot::{LootKind, spawn_loot};
 use crate::mission::MissionStatus;
 use crate::net::{NetMode, authority};
@@ -32,6 +33,7 @@ const CARRIED_HALF: f32 = 6.0;
 // loot: c chip, i ingot, x crystal, r relic, p plasma, w crate
 // guards: d sentry drone, s stalker, h warden, b brute, g herald, z conductor
 // perks: 1 overdrive, 2 nano patch, 3 shock field, 4 cloak, 5 recharge, 6 resupply
+// fixtures (bought with the haul): m vending machine, a anti-matter container
 
 pub struct RoomPlugin;
 
@@ -923,6 +925,10 @@ fn populate(commands: &mut Commands, grid: &RoomGrid, seed: u32, deck: u8) {
                 spawn_enemy(commands, kind, pos, false);
             } else if let Some(kind) = PerkKind::from_char(ch) {
                 spawn_pickup(commands, kind, pos);
+            } else if ch == 'm' {
+                spawn_vending(commands, pos, deck);
+            } else if ch == 'a' {
+                spawn_tank(commands, pos, deck);
             }
         }
     }

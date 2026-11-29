@@ -280,22 +280,27 @@ fn pick_up_perks(
 
         let kind = pickup.0;
         commands.entity(entity).despawn();
-        perks.start(kind);
-        match kind {
-            PerkKind::Overdrive => arsenal.refill(),
-            PerkKind::NanoPatch => {
-                health.current = health.max;
-                health.shield = health.max_shield;
-                dash.cooldown = 0.0;
-            }
-            PerkKind::Recharge => {
-                ability.cooldown = 0.0;
-                ability.charge = RIOT_LIFE;
-            }
-            PerkKind::Resupply => arsenal.resupply(),
-            PerkKind::ShockField | PerkKind::Cloak => {}
-        }
+        grant(kind, &mut perks, &mut health, &mut dash, &mut arsenal, &mut ability);
         fx(&mut commands, FxKind::Perk(kind), pos, 0.0, kind.color());
+    }
+}
+
+/// Gives a pirate `kind`, however they came by it: picked up or bought.
+pub fn grant(kind: PerkKind, perks: &mut Perks, health: &mut Health, dash: &mut Dash, arsenal: &mut Arsenal, ability: &mut Ability) {
+    perks.start(kind);
+    match kind {
+        PerkKind::Overdrive => arsenal.refill(),
+        PerkKind::NanoPatch => {
+            health.current = health.max;
+            health.shield = health.max_shield;
+            dash.cooldown = 0.0;
+        }
+        PerkKind::Recharge => {
+            ability.cooldown = 0.0;
+            ability.charge = RIOT_LIFE;
+        }
+        PerkKind::Resupply => arsenal.resupply(),
+        PerkKind::ShockField | PerkKind::Cloak => {}
     }
 }
 

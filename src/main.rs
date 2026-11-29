@@ -19,6 +19,8 @@ mod enemies;
 mod guns;
 mod headless;
 mod hud;
+mod kiosk;
+mod kiosk_view;
 mod loot;
 mod menu;
 mod mine_view;
@@ -171,7 +173,7 @@ impl Plugin for GamePlugins {
             drops::DropsPlugin,
             class::ClassPlugin,
             crew::CrewPlugin,
-            (vault::VaultPlugin, challenge::ChallengePlugin, breach::BreachPlugin, boss::BossPlugin, stats::StatsPlugin),
+            (vault::VaultPlugin, challenge::ChallengePlugin, breach::BreachPlugin, boss::BossPlugin, stats::StatsPlugin, kiosk::KioskPlugin),
         ));
     }
 }
@@ -206,6 +208,7 @@ impl Plugin for ViewPlugins {
                 skills::ProgressPlugin,
                 arc_view::ArcViewPlugin,
                 bubble_view::BubbleViewPlugin,
+                kiosk_view::KioskViewPlugin,
             ),
         ));
     }

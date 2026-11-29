@@ -1,6 +1,8 @@
 //! Procedural deck layouts: rooms joined by corridors, with loot and guards that
 //! get richer and nastier the deeper the crew goes. The vault room is sealed off
-//! behind a single gate ('G'), the only way in. Deterministic integer maths
+//! behind a single gate ('G'), the only way in. Vending machines ('m') and
+//! anti-matter containers ('a') go in last, from a stream of their own, so the
+//! rest of a deck is the same with or without them. Deterministic integer maths
 //! only, so every machine builds the same deck from `(seed, deck)`.
 
 use std::cmp::Reverse;
@@ -148,7 +150,29 @@ const MIN_ROOMS: usize = 4;
 /// Perk pickups: restores and ammo are common, the tactical ones rarer.
 const PERK_TABLE: &[(char, u32)] = &[('1', 3), ('2', 3), ('3', 2), ('4', 2), ('5', 2), ('6', 3)];
 
+/// Mixed into the seed for the fixtures' own stream.
+const FIXTURE_SALT: u32 = 0x6B43_A9B5;
+
 pub fn generate(seed: u32, deck: u8, decks: u8) -> Layout {
+    let Draft { mut layout, attempt, rooms, start } = draft(seed, deck, decks);
+    let mut rng = Gen::new(seed ^ FIXTURE_SALT, deck, attempt);
+    let rooms: Vec<Rect> = (1..rooms.len()).filter(|&i| i != start).map(|i| rooms[i]).collect();
+    place_fixtures(&mut rng, &mut layout.tiles, &rooms, deck);
+    layout
+}
+
+/// A deck with everything but its fixtures, and how it came about.
+struct Draft {
+    layout: Layout,
+    /// The attempt that built it.
+    attempt: u32,
+    /// Every room, the vault room first.
+    rooms: Vec<Rect>,
+    /// The arrival room, in `rooms`.
+    start: usize,
+}
+
+fn draft(seed: u32, deck: u8, decks: u8) -> Draft {
     // A corridor between other rooms can clip the sealed vault room; roll again.
     (0..)
         .find_map(|attempt| try_generate(seed, deck, decks, attempt))
@@ -156,7 +180,7 @@ pub fn generate(seed: u32, deck: u8, decks: u8) -> Layout {
 }
 
 /// One go at a deck; `None` if the vault room's seal cut the rest of it apart.
-fn try_generate(seed: u32, deck: u8, decks: u8, attempt: u32) -> Option<Layout> {
+fn try_generate(seed: u32, deck: u8, decks: u8, attempt: u32) -> Option<Draft> {
     let mut rng = Gen::new(seed, deck, attempt);
     let last = deck + 1 >= decks;
     let mut tiles = vec![vec!['#'; COLS]; ROWS];
@@ -265,7 +289,26 @@ fn try_generate(seed: u32, deck: u8, decks: u8, attempt: u32) -> Option<Layout> 
 
     let Rect { x, y, w, h } = rooms[goal];
     let vault_room = (x, y, w, h);
-    Some(Layout { tiles, spawn, vault, gate, vault_room, gate_outside, gate_inside, keeper })
+    let layout = Layout { tiles, spawn, vault, gate, vault_room, gate_outside, gate_inside, keeper };
+    Some(Draft { layout, attempt, rooms, start })
+}
+
+/// Vending machines and anti-matter containers, more of them the deeper the
+/// deck, scattered over `rooms` (never the arrival or vault room).
+fn place_fixtures(rng: &mut Gen, tiles: &mut [Vec<char>], rooms: &[Rect], deck: u8) {
+    let deck = deck as usize;
+    for (item, count) in [('m', 1 + deck / 2), ('a', 2 + deck)] {
+        let mut placed = 0;
+        for _ in 0..count * 40 {
+            if placed == count {
+                break;
+            }
+            let room = rooms[rng.range(0, rooms.len() - 1)];
+            if place(rng, tiles, &room, item, None) {
+                placed += 1;
+            }
+        }
+    }
 }
 
 /// Top-left tile of the 2x2 vault, dead centre in the vault room.
@@ -547,8 +590,8 @@ fn place_door(rng: &mut Gen, tiles: &mut [Vec<char>], room: &Rect) {
 }
 
 /// Puts `item` on a random plain floor tile inside `room`, away from the walls.
-/// Guards also keep their distance from `avoid`.
-fn place(rng: &mut Gen, tiles: &mut [Vec<char>], room: &Rect, item: char, avoid: Option<(usize, usize)>) {
+/// Guards also keep their distance from `avoid`. False if no spot turned up.
+fn place(rng: &mut Gen, tiles: &mut [Vec<char>], room: &Rect, item: char, avoid: Option<(usize, usize)>) -> bool {
     for _ in 0..40 {
         let x = rng.range(room.x + 1, room.x + room.w - 2);
         let y = rng.range(room.y + 1, room.y + room.h - 2);
@@ -562,8 +605,9 @@ fn place(rng: &mut Gen, tiles: &mut [Vec<char>], room: &Rect, item: char, avoid:
             }
         }
         tiles[y][x] = item;
-        return;
+        return true;
     }
+    false
 }
 
 /// Whether a tile can be walked on. The vault gate counts as open here; in play
@@ -740,6 +784,52 @@ mod tests {
         }
         for shape in [Shape::Plain, Shape::Notched, Shape::Cross] {
             assert!(shapes.contains(&shape), "{shape:?} never comes up");
+        }
+    }
+
+    #[test]
+    fn fixtures_come_in_the_right_numbers_outside_the_arrival_and_vault_rooms() {
+        for decks in [1, 3] {
+            for seed in 1..400 {
+                for deck in 0..decks {
+                    let Draft { rooms, start, .. } = draft(seed, deck, decks);
+                    let layout = generate(seed, deck, decks);
+                    let tiles = &layout.tiles;
+                    let count = |c: char| tiles.iter().flatten().filter(|&&t| t == c).count();
+                    assert_eq!(count('m'), 1 + deck as usize / 2, "seed {seed} deck {deck}/{decks}: vending machines");
+                    assert_eq!(count('a'), 2 + deck as usize, "seed {seed} deck {deck}/{decks}: containers");
+                    for (y, row) in tiles.iter().enumerate() {
+                        for (x, &ch) in row.iter().enumerate() {
+                            if matches!(ch, 'm' | 'a') {
+                                assert!(is_open(ch));
+                                assert!(!rooms[0].contains((x, y)), "seed {seed} deck {deck}: {ch:?} in the vault room");
+                                assert!(!rooms[start].contains((x, y)), "seed {seed} deck {deck}: {ch:?} in the arrival room");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixtures_leave_the_rest_of_the_deck_as_it_was() {
+        for seed in 1..300 {
+            for deck in 0..3 {
+                let bare = draft(seed, deck, 3).layout;
+                let full = generate(seed, deck, 3);
+                assert!(bare.tiles.iter().flatten().all(|&c| !matches!(c, 'm' | 'a')), "seed {seed} deck {deck}: no fixtures yet");
+                for (y, (was, now)) in bare.tiles.iter().zip(&full.tiles).enumerate() {
+                    for (x, (&was, &now)) in was.iter().zip(now).enumerate() {
+                        if matches!(now, 'm' | 'a') {
+                            assert!(matches!(was, '.' | ','), "seed {seed} deck {deck}: {now:?} on {was:?} at ({x},{y})");
+                        } else {
+                            assert_eq!(was, now, "seed {seed} deck {deck}: ({x},{y}) changed");
+                        }
+                    }
+                }
+                assert_eq!((bare.spawn, bare.vault, bare.gate, bare.keeper), (full.spawn, full.vault, full.gate, full.keeper));
+            }
         }
     }
 

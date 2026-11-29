@@ -20,6 +20,7 @@ use crate::crew::{Link, Roster};
 use crate::drops::EnemyDrop;
 use crate::enemies::EnemyLook;
 use crate::guns::Arsenal;
+use crate::kiosk::{AntimatterTank, VendPick, VendingMachine};
 use crate::loot::LootKind;
 use crate::skills::SkillRanks;
 use crate::mission::MissionStatus;
@@ -374,6 +375,9 @@ impl Plugin for NetPlugin {
             .replicate::<Boons>()
             .replicate::<SkillRanks>()
             .replicate::<Vault>()
+            .replicate::<VendingMachine>()
+            .replicate::<VendPick>()
+            .replicate::<AntimatterTank>()
             .replicate::<Looting>()
             .replicate::<Challenge>()
             .replicate::<Rewards>()

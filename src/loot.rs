@@ -7,10 +7,15 @@ use crate::mission::Alarm;
 use crate::net::{LocalPlayer, authority};
 use crate::player::{Controls, PirateStatus, Player};
 use crate::hud::{self, HudSlot};
+use crate::kiosk::{self, ANTIMATTER_COLOR, AntimatterTank, TankState, VendPick, VendingMachine};
+use crate::perks::PerkKind;
 use crate::vault::{VAULT_REACH, Vault};
 use crate::{GameState, Level};
 
-const PICKUP_RADIUS: f32 = 14.0;
+/// Loot this close can be taken; it comes before any deck fixture in reach.
+pub const PICKUP_RADIUS: f32 = 14.0;
+/// The prompt's colour when the haul won't cover a fixture's price.
+const SHORT_COLOR: Color = Color::srgb(1.0, 0.4, 0.35);
 
 pub struct LootPlugin;
 
@@ -29,7 +34,7 @@ impl Plugin for LootViewPlugin {
     fn build(&self, app: &mut App) {
         app.add_observer(dress_loot)
             .add_systems(Startup, spawn_hud)
-            .add_systems(Update, (bob_loot, update_hud));
+            .add_systems(Update, (bob_loot, update_hud, update_shop));
     }
 }
 
@@ -183,7 +188,74 @@ fn pick_up_loot(
     }
 }
 
-fn spawn_hud(mut commands: Commands, slots: Query<(Entity, &HudSlot)>) {
+/// A deck fixture in reach of E.
+#[derive(Clone, Copy)]
+enum Fixture {
+    Vending(VendingMachine),
+    Tank(AntimatterTank),
+}
+
+/// What E uses for a pirate standing somewhere.
+enum InReach {
+    Loot(LootKind),
+    Fixture(Fixture),
+}
+
+/// Loose loot in reach comes first, then the fixture the host would pick
+/// (`kiosk::nearest_fixture`). A spent container has nothing left to offer,
+/// so it never stands in front of anything else.
+fn in_reach(
+    pos: Vec2,
+    loot: &Query<(Entity, &LootKind, &Transform)>,
+    machines: &Query<(&VendingMachine, &Transform)>,
+    tanks: &Query<(&AntimatterTank, &Transform)>,
+) -> Option<InReach> {
+    if let Some((_, kind, _)) = nearest_loot(pos, loot.iter()) {
+        return Some(InReach::Loot(kind));
+    }
+    let machines = machines.iter().map(|(m, t)| (Fixture::Vending(*m), t.translation.truncate()));
+    let tanks = tanks
+        .iter()
+        .filter(|(a, _)| a.state != TankState::Spent)
+        .map(|(a, t)| (Fixture::Tank(*a), t.translation.truncate()));
+    kiosk::nearest_fixture(pos, machines.chain(tanks)).map(InReach::Fixture)
+}
+
+/// What E does at `fixture` with `credits` in the haul and `pick` picked on
+/// a vending machine's menu, and in what colour.
+fn fixture_prompt(fixture: Fixture, credits: u32, pick: PerkKind) -> (String, Color) {
+    match fixture {
+        Fixture::Vending(m) if !m.ready() => (format!("Restocking  -  {}s", m.restock), hud::DIM),
+        Fixture::Vending(m) if credits < m.price(pick) => {
+            (format!("{}  -  need {}", pick.name(), hud::credits(m.price(pick))), SHORT_COLOR)
+        }
+        Fixture::Vending(m) => (format!("Buy {}  ({})", pick.name(), hud::credits(m.price(pick))), pick.color()),
+        Fixture::Tank(a) if a.state != TankState::Idle => ("Armed  -  lure a guard close".into(), ANTIMATTER_COLOR),
+        Fixture::Tank(a) if credits < a.price => (format!("Anti-matter  -  need {} cr", a.price), SHORT_COLOR),
+        Fixture::Tank(a) => (format!("Arm anti-matter  ({} cr)", a.price), ANTIMATTER_COLOR),
+    }
+}
+
+/// A vending machine's menu, over the E prompt while the local pirate stands
+/// at a ready one.
+#[derive(Component)]
+struct ShopPanel;
+
+/// One perk's row on the menu, or a piece of it.
+#[derive(Component, Clone, Copy)]
+struct ShopPart(PerkKind, Part);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Row,
+    Marker,
+    Icon,
+    Name,
+    Category,
+    Price,
+}
+
+fn spawn_hud(mut commands: Commands, assets: Res<AssetServer>, slots: Query<(Entity, &HudSlot)>) {
     // Stacked at the right of the card's header: what you're carrying out.
     commands.entity(hud::slot(&slots, HudSlot::Haul)).with_children(|haul| {
         haul.spawn(hud::text("HAUL", 10.0, hud::LABEL));
@@ -192,46 +264,124 @@ fn spawn_hud(mut commands: Commands, slots: Query<(Entity, &HudSlot)>) {
         haul.spawn((ItemsText, hud::text("", 11.0, hud::DIM), TextLayout::no_wrap()));
     });
 
-    commands.entity(hud::slot(&slots, HudSlot::Prompt)).with_child((
-        PromptPanel,
-        hud::panel(Node {
-            column_gap: Val::Px(10.0),
-            align_items: AlignItems::Center,
-            padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
-            display: Display::None,
-            ..default()
-        }),
-        children![hud::key_cap("E"), (PromptText, hud::text("", 17.0, Color::WHITE))],
-    ));
+    commands.entity(hud::slot(&slots, HudSlot::Prompt)).with_children(|slot| {
+        // Small rows, so the menu stays low on the screen, clear of the
+        // pirate in the middle. The columns are fixed, so they line up.
+        slot.spawn((
+            ShopPanel,
+            hud::panel(Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(2.0),
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
+                margin: UiRect::bottom(Val::Px(6.0)),
+                display: Display::None,
+                ..default()
+            }),
+        ))
+        .with_children(|shop| {
+            shop.spawn(Node {
+                column_gap: Val::Px(10.0),
+                align_items: AlignItems::Center,
+                margin: UiRect::bottom(Val::Px(3.0)),
+                ..default()
+            })
+            .with_children(|header| {
+                header.spawn((hud::text("VENDING", 10.0, hud::LABEL), Node { flex_grow: 1.0, ..default() }));
+                header.spawn(hud::key_hint("WHEEL", "choose"));
+                header.spawn(hud::key_hint("E", "buy"));
+            });
+            for kind in PerkKind::ALL {
+                shop.spawn((
+                    ShopPart(kind, Part::Row),
+                    Node {
+                        column_gap: Val::Px(5.0),
+                        align_items: AlignItems::Center,
+                        padding: UiRect::axes(Val::Px(5.0), Val::Px(1.0)),
+                        border: UiRect { left: Val::Px(2.0), ..UiRect::all(Val::Px(1.0)) },
+                        ..default()
+                    },
+                    BackgroundColor(Color::NONE),
+                    BorderColor::all(Color::NONE),
+                    children![
+                        (ShopPart(kind, Part::Marker), hud::text(">", 12.0, Color::NONE)),
+                        (
+                            ShopPart(kind, Part::Icon),
+                            ImageNode::new(assets.load(kind.sprite())),
+                            Node {
+                                width: Val::Px(16.0),
+                                height: Val::Px(16.0),
+                                flex_shrink: 0.0,
+                                ..default()
+                            },
+                        ),
+                        (
+                            ShopPart(kind, Part::Name),
+                            hud::text(kind.name(), 12.0, kind.color()),
+                            TextLayout::no_wrap(),
+                            Node { min_width: Val::Px(82.0), ..default() },
+                        ),
+                        (
+                            ShopPart(kind, Part::Category),
+                            hud::text(kind.category(), 10.0, hud::LABEL),
+                            TextLayout::no_wrap(),
+                            Node { min_width: Val::Px(46.0), ..default() },
+                        ),
+                        (
+                            ShopPart(kind, Part::Price),
+                            hud::text("", 12.0, hud::GOLD),
+                            TextLayout::new(Justify::Right, LineBreak::NoWrap),
+                            Node { min_width: Val::Px(58.0), flex_grow: 1.0, ..default() },
+                        ),
+                    ],
+                ));
+            }
+        });
+
+        slot.spawn((
+            PromptPanel,
+            hud::panel(Node {
+                column_gap: Val::Px(10.0),
+                align_items: AlignItems::Center,
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
+                display: Display::None,
+                ..default()
+            }),
+            children![hud::key_cap("E"), (PromptText, hud::text("", 17.0, Color::WHITE))],
+        ));
+    });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_hud(
-    player: Option<Single<(&Player, &Transform), With<LocalPlayer>>>,
+    player: Option<Single<(&Player, &Transform, Option<&VendPick>), With<LocalPlayer>>>,
     loot: Query<(Entity, &LootKind, &Transform)>,
     vaults: Query<(&Vault, &Transform)>,
+    machines: Query<(&VendingMachine, &Transform)>,
+    tanks: Query<(&AntimatterTank, &Transform)>,
     mut haul_text: Single<&mut Text, (With<HaulText>, Without<ItemsText>, Without<PromptText>)>,
     mut items_text: Single<&mut Text, (With<ItemsText>, Without<PromptText>)>,
     mut panel: Single<&mut Node, With<PromptPanel>>,
     prompt: Single<(&mut Text, &mut TextColor), With<PromptText>>,
 ) {
     let Some(player) = player else { return };
-    let (player, transform) = *player;
+    let (player, transform, pick) = *player;
     haul_text.set_if_neq(Text(hud::credits(player.credits)));
     let items = if player.items == 1 { "1 item".into() } else { format!("{} items", player.items) };
     items_text.set_if_neq(Text(items));
 
-    // Loose loot in reach comes first; the vault takes a while anyway.
+    // The vault takes a while anyway, so it comes after anything else in reach.
     let pos = transform.translation.truncate();
-    let shown = if let Some((_, kind, _)) = nearest_loot(pos, loot.iter()) {
-        Some((format!("Take {}  ({} cr)", kind.name(), kind.value()), kind.color()))
-    } else {
-        vaults
+    let pick = pick.copied().unwrap_or_default().kind();
+    let shown = match in_reach(pos, &loot, &machines, &tanks) {
+        Some(InReach::Loot(kind)) => Some((format!("Take {}  ({} cr)", kind.name(), kind.value()), kind.color())),
+        Some(InReach::Fixture(fixture)) => Some(fixture_prompt(fixture, player.credits, pick)),
+        None => vaults
             .iter()
             .find(|(v, t)| v.bars > 0 && t.translation.truncate().distance(pos) <= VAULT_REACH)
             .map(|(v, _)| {
                 let left = if v.bars == 1 { "1 bar left".into() } else { format!("{} bars left", v.bars) };
                 (format!("Hold to loot the {} vault  ({left})", v.tier.name()), v.tier.color())
-            })
+            }),
     };
     let display = if shown.is_some() { Display::Flex } else { Display::None };
     if panel.display != display {
@@ -241,5 +391,86 @@ fn update_hud(
         let (mut text, mut color) = prompt.into_inner();
         text.set_if_neq(Text(line));
         color.set_if_neq(TextColor(tint));
+    }
+}
+
+/// Opens the menu while E would use a ready vending machine and the local
+/// pirate is in play to browse it: every perk with
+/// its price there, gold if the haul covers it. The picked one is lit in its
+/// colour and marked; the rest are dimmed.
+#[allow(clippy::type_complexity)]
+fn update_shop(
+    player: Option<Single<(&Player, &Health, &Transform, Option<&VendPick>), With<LocalPlayer>>>,
+    loot: Query<(Entity, &LootKind, &Transform)>,
+    machines: Query<(&VendingMachine, &Transform)>,
+    tanks: Query<(&AntimatterTank, &Transform)>,
+    panel: Single<(&mut Node, &mut BorderColor), (With<ShopPanel>, Without<ShopPart>)>,
+    mut parts: Query<(
+        &ShopPart,
+        Option<&mut BackgroundColor>,
+        Option<&mut BorderColor>,
+        Option<&mut ImageNode>,
+        Option<&mut Text>,
+        Option<&mut TextColor>,
+    )>,
+) {
+    let (mut node, mut accent) = panel.into_inner();
+    let open = player.as_ref().and_then(|p| {
+        let (player, health, transform, pick) = **p;
+        // The host only lets a pirate in play browse.
+        if health.is_dead() || player.status != PirateStatus::Active {
+            return None;
+        }
+        match in_reach(transform.translation.truncate(), &loot, &machines, &tanks) {
+            Some(InReach::Fixture(Fixture::Vending(m))) if m.ready() => Some((m, player.credits, pick.copied().unwrap_or_default().kind())),
+            _ => None,
+        }
+    });
+    let display = if open.is_some() { Display::Flex } else { Display::None };
+    if node.display != display {
+        node.display = display;
+    }
+    let Some((machine, credits, pick)) = open else { return };
+    accent.set_if_neq(BorderColor { top: pick.color(), ..BorderColor::all(hud::EDGE) });
+    for (&ShopPart(kind, part), background, border, image, text, color) in &mut parts {
+        let picked = kind == pick;
+        let fade = |c: Color| if picked { c } else { c.with_alpha(c.alpha() * 0.4) };
+        let price = machine.price(kind);
+        let tint = match part {
+            Part::Row => {
+                if let Some(mut background) = background {
+                    background.set_if_neq(BackgroundColor(if picked { kind.color().with_alpha(0.16) } else { Color::NONE }));
+                }
+                if let Some(mut border) = border {
+                    let lit = BorderColor { left: kind.color(), ..BorderColor::all(kind.color().with_alpha(0.35)) };
+                    border.set_if_neq(if picked { lit } else { BorderColor::all(Color::NONE) });
+                }
+                continue;
+            }
+            Part::Marker => if picked { kind.color() } else { Color::NONE },
+            Part::Icon => {
+                if let Some(mut image) = image {
+                    let shade = fade(Color::WHITE);
+                    if image.color != shade {
+                        image.color = shade;
+                    }
+                }
+                continue;
+            }
+            Part::Name => fade(kind.color()),
+            Part::Category => fade(hud::LABEL),
+            Part::Price => {
+                if let Some(mut text) = text {
+                    let label = hud::credits(price);
+                    if text.0 != label {
+                        text.0 = label;
+                    }
+                }
+                fade(if credits >= price { hud::GOLD } else { SHORT_COLOR })
+            }
+        };
+        if let Some(mut color) = color {
+            color.set_if_neq(TextColor(tint));
+        }
     }
 }

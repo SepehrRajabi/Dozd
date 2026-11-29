@@ -1120,6 +1120,28 @@ def explosion(radius=26):
     return px
 
 
+def annihilation(radius=88):
+    """White anti-matter blast (tinted in game), drawn 1:1 to its reach: a
+    blinding core, a ragged dithered body and a hard shock ring at the edge."""
+    size = radius * 2 + 1
+    px = [[(0, 0, 0, 0)] * size for _ in range(size)]
+    for y in range(size):
+        for x in range(size):
+            d = ((x - radius) ** 2 + (y - radius) ** 2) ** 0.5 / radius
+            n = noise(x, y, 11)
+            if d < 0.28:
+                px[y][x] = WHITE
+            elif d < 0.5 + 0.12 * n:
+                px[y][x] = (255, 255, 255, 210)
+            elif d < 0.72 + 0.1 * n and (x + y) % 2 == 0:
+                px[y][x] = (255, 255, 255, 120)
+            elif abs(d - 0.955) < 0.03:
+                px[y][x] = (255, 255, 255, 235)
+            elif 0.86 < d < 0.925 and (x + y) % 2 == 0:
+                px[y][x] = (255, 255, 255, 80)
+    return px
+
+
 def shock_ring(radius=56):
     """Dashed ring drawn around a pirate while their shock field is up."""
     size = radius * 2 + 1
@@ -3339,6 +3361,148 @@ def gate_tiles():
     return sealed, opened
 
 
+# --------------------------------------------------------------------------
+# Kiosks: deck fixtures bought from with the haul (see src/kiosk_view.rs).
+# --------------------------------------------------------------------------
+
+# 16x22, standing on its tile with its head over the one behind. The glass
+# (columns 2-13, rows 4-15) is left dark: the game lays the stocked perk's
+# badge and a lit panel over it.
+VENDING = (
+    [
+        "kkkkkkkkkkkkkkkk",
+        "khhhhhhhhhhhhhsk",
+        "khLLlLLLLLLlLLsk",
+        "khkkkkkkkkkkkksk",
+        "khGGGGGGGGGGGGsk",
+        "khGgGGGGGGGGGGsk",
+        "khGGgGGGGGGGGGsk",
+        "khGGGGGGGGGGGGsk",
+        "khGGGGGGGGGGGGsk",
+        "khGGGGGGGGGGGGsk",
+        "khGGGGGGGGGGGGsk",
+        "khGGGGGGGGGGGGsk",
+        "khGGGGGGGGGGGGsk",
+        "khGGGGGGGGGGGGsk",
+        "khGGGGGGGGGGGGsk",
+        "khGGGGGGGGGGGGsk",
+        "khkkkkkkkkkkkksk",
+        "khSSSSSSSSSkYksk",
+        "khkkkkkkkkSSSSsk",
+        "khTTTTTTTkSBSAsk",
+        "khkkkkkkkkSSSSsk",
+        "kkkkkkkkkkkkkkkk",
+    ],
+    {
+        "h": rgb(112, 122, 148),
+        "S": rgb(70, 78, 100),
+        "s": rgb(44, 49, 66),
+        "L": rgb(80, 230, 255),
+        "l": rgb(40, 130, 160),
+        "G": rgb(12, 22, 30),
+        "g": rgb(30, 52, 64),
+        "Y": AMBER,
+        "T": rgb(8, 8, 14),
+        "B": rgb(80, 230, 255),
+        "A": rgb(255, 90, 80),
+    },
+)
+
+# 14x20 canister: steel caps and hazard bands round a glass window holding a
+# violet anti-matter core.
+TANK = [
+    "...kkkkkkkk...",
+    "...kHCCCCck...",
+    ".kkkkkkkkkkkk.",
+    "kHHCCCCCCCCcck",
+    "kyYYyyYYyyYYyk",
+    "kkkkkkkkkkkkkk",
+    "kHkVVVVVVVVkck",
+    "kHkwVVppVVVkck",
+    "kHkwVpPPpVVkck",
+    "kHkVpPQQPpVkck",
+    "kHkVpPQQPpVkck",
+    "kHkVVpPPpVVkck",
+    "kHkVVVppVVVkck",
+    "kHkVVVVVVVVkck",
+    "kkkkkkkkkkkkkk",
+    "kyYYyyYYyyYYyk",
+    "kHHCCCCCCCCcck",
+    "kHCCCCCCCCCcck",
+    ".kcccccccccck.",
+    "..kkkkkkkkkk..",
+]
+TANK_METAL = {
+    "H": rgb(150, 160, 186),
+    "C": rgb(96, 104, 128),
+    "c": rgb(58, 64, 82),
+    "Y": AMBER,
+    "y": rgb(40, 34, 30),
+    "V": rgb(34, 14, 52),
+    "p": rgb(120, 40, 170),
+    "P": rgb(200, 80, 255),
+    "Q": rgb(255, 190, 255),
+}
+# Just the core, near-white, so the game can tint it and make it pulse.
+TANK_CORE = {
+    "p": rgb(255, 255, 255, 130),
+    "P": rgb(255, 255, 255, 210),
+    "Q": WHITE,
+}
+
+# What's left once it's gone off: valve blown away, glass shattered to stubs,
+# the steel scorched and cracked.
+TANK_SPENT = (
+    [
+        "..............",
+        "....kk..kk....",
+        ".kkkkkkkkkkkk.",
+        "kHHCCrCCrCCcck",
+        "kyYYyyYYyyYYyk",
+        "kkgkkkkkkkgkkk",
+        "kHkggVgVVggkck",
+        "kHkgVVVVVVgkck",
+        "kHkVVVVVVVVkck",
+        "kHkVVVeVVVVkck",
+        "kHkVVVVVVVVkck",
+        "kHkgVVVVVVVkck",
+        "kHkgVVVVVgVkck",
+        "kHkggVgVgggkck",
+        "kkkkkkkkkkkkkk",
+        "kyYYyyYYyyYYyk",
+        "kHHCkCCCCCCcck",
+        "kHCCCkCCCCCcck",
+        ".kcccccccccck.",
+        "..kkkkkkkkkk..",
+    ],
+    {
+        "H": rgb(104, 98, 106),
+        "C": rgb(70, 64, 72),
+        "c": rgb(40, 36, 44),
+        "r": rgb(48, 34, 34),
+        "Y": rgb(140, 96, 40),
+        "y": rgb(30, 26, 24),
+        "V": rgb(10, 6, 14),
+        "g": rgb(150, 130, 175),
+        "e": rgb(255, 120, 60),
+    },
+)
+
+
+def vending_screen():
+    """The vending machine's lit glass, white with faint scanlines and darker
+    edges, tinted in game by the perk in stock."""
+    px = canvas(12, 12)
+    for y in range(12):
+        for x in range(12):
+            edge = min(x, y, 11 - x, 11 - y)
+            a = 150 if y % 2 == 0 else 115
+            if edge == 0:
+                a -= 50
+            px[y][x] = (255, 255, 255, a)
+    return px
+
+
 def shadow():
     px = blank((0, 0, 0, 0))
     cx, cy, rx, ry = 7.5, 13.5, 6.0, 2.0
@@ -3477,6 +3641,21 @@ def main():
     write_png(ROOT / "tiles" / "gate.png", gate)
     write_png(ROOT / "tiles" / "gate_open.png", gate_open)
 
+    vending = from_ascii("vending", *VENDING, width=16, height=22)
+    write_png(ROOT / "kiosk" / "vending.png", vending)
+    vending_glass = vending_screen()
+    write_png(ROOT / "kiosk" / "vending_screen.png", vending_glass)
+    tank = from_ascii("tank", TANK, TANK_METAL, width=14, height=20)
+    write_png(ROOT / "kiosk" / "tank.png", tank)
+    tank_core = from_ascii("tank_core", ["".join(c if c in "pPQ" else "." for c in r) for r in TANK], TANK_CORE, width=14, height=20)
+    write_png(ROOT / "kiosk" / "tank_core.png", tank_core)
+    tank_spent = from_ascii("tank_spent", *TANK_SPENT, width=14, height=20)
+    write_png(ROOT / "kiosk" / "tank_spent.png", tank_spent)
+    tank_glow = radial(24, WHITE, 200, power=2.0)
+    write_png(ROOT / "kiosk" / "tank_glow.png", tank_glow)
+    blast = annihilation()
+    write_png(ROOT / "fx" / "annihilation.png", blast)
+
     title = logo()
     write_png(ROOT / "ui" / "logo.png", title)
 
@@ -3496,6 +3675,8 @@ def main():
     write_png(PREVIEW / "prism.png", contact_sheet([prism, prism_open, prism_core, aegis, shard], scale=4))
     write_png(PREVIEW / "perks.png", contact_sheet(list(perks.values()) + list(drops.values())))
     write_png(PREVIEW / "guns.png", contact_sheet(list(guns.values())))
+    write_png(PREVIEW / "kiosk.png", contact_sheet([vending, vending_glass, tank, tank_core, tank_spent, tank_glow]))
+    write_png(PREVIEW / "annihilation.png", contact_sheet([blast], scale=2))
     write_png(
         PREVIEW / "fx.png",
         contact_sheet(list(PROJECTILES.values()) + list(fx.values()) + [crosshair]),
