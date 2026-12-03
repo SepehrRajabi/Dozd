@@ -19,8 +19,8 @@ use crate::combat::{Fx, Health, ProjectileLook};
 use crate::crew::{Link, Roster};
 use crate::drops::EnemyDrop;
 use crate::enemies::EnemyLook;
-use crate::guns::Arsenal;
-use crate::kiosk::{AntimatterTank, VendPick, VendingMachine};
+use crate::guns::{Arsenal, GunKind};
+use crate::kiosk::{AntimatterTank, Blockade, VendPick, VendingMachine};
 use crate::loot::LootKind;
 use crate::skills::SkillRanks;
 use crate::mission::MissionStatus;
@@ -28,6 +28,7 @@ use crate::perks::{PerkPickup, Perks};
 use crate::player::{Aim, Dash, Player, Walking};
 use crate::vault::{Looting, Vault};
 use crate::stats::RunStats;
+use crate::trust::{Key, Receipt};
 use crate::{GameState, Level};
 
 pub const DEFAULT_PORT: u16 = 5000;
@@ -336,6 +337,45 @@ pub struct ChooseLoadout(pub Loadout);
 #[derive(Message, Serialize, Deserialize, Clone, Copy, Debug)]
 pub struct TakePart(pub bool);
 
+/// The host asks a joiner, as they connect, to prove who they are: to sign
+/// `nonce` for the server whose key is `server` (see `trust`).
+#[derive(Message, Serialize, Deserialize, Clone, Debug)]
+pub struct KeyChallenge {
+    pub server: Key,
+    pub nonce: Key,
+}
+
+/// A joiner's answer to the host's challenge: their key, their signature over
+/// it (`Identity::answer`), and the receipts for the guns they bought for
+/// multiplayer, on any server.
+#[derive(Message, Serialize, Deserialize, Clone, Debug)]
+pub struct Prove {
+    pub player: Key,
+    pub signature: Vec<u8>,
+    pub receipts: Vec<Receipt>,
+}
+
+/// The host tells a joiner which guns with a price it lets them carry: those
+/// with a receipt it signed, or a server it trusts did. Sent after their
+/// proof, and again after each gun they buy.
+#[derive(Message, Serialize, Deserialize, Clone, Debug)]
+pub struct Accepted(pub Vec<GunKind>);
+
+/// A joiner buys a gun with a price on this server, out of their own
+/// multiplayer bank.
+#[derive(Message, Serialize, Deserialize, Clone, Copy, Debug)]
+pub struct BuyGun(pub GunKind);
+
+/// The host's signed receipt for a gun a joiner bought on it, for them to
+/// keep and pay for.
+#[derive(Message, Serialize, Deserialize, Clone, Debug)]
+pub struct Receipted(pub Receipt);
+
+/// The host took these guns out of a joiner's loadout: they weren't bought on
+/// this server, or one it trusts.
+#[derive(Message, Serialize, Deserialize, Clone, Debug)]
+pub struct Stripped(pub Vec<GunKind>);
+
 pub struct NetPlugin;
 
 impl Plugin for NetPlugin {
@@ -378,6 +418,7 @@ impl Plugin for NetPlugin {
             .replicate::<VendingMachine>()
             .replicate::<VendPick>()
             .replicate::<AntimatterTank>()
+            .replicate::<Blockade>()
             .replicate::<Looting>()
             .replicate::<Challenge>()
             .replicate::<Rewards>()
@@ -391,6 +432,12 @@ impl Plugin for NetPlugin {
             .add_client_message::<PlayerInput>(Channel::Ordered)
             .add_client_message::<ChooseLoadout>(Channel::Ordered)
             .add_client_message::<TakePart>(Channel::Ordered)
+            .add_client_message::<Prove>(Channel::Ordered)
+            .add_client_message::<BuyGun>(Channel::Ordered)
+            .add_server_message::<KeyChallenge>(Channel::Ordered)
+            .add_server_message::<Accepted>(Channel::Ordered)
+            .add_server_message::<Receipted>(Channel::Ordered)
+            .add_server_message::<Stripped>(Channel::Ordered)
             .add_server_event::<Fx>(Channel::Unordered)
             .add_observer(start_session)
             .add_observer(end_session)

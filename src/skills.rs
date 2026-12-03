@@ -10,6 +10,13 @@
 //! `SkillRanks`, and the host spawns them with it. For now the host takes a
 //! joiner's ranks on trust; trusted progression servers come later.
 //!
+//! Banked credits also buy guns that have a price (`GunKind::price`), for
+//! good, in one progression. Solo, a bought gun is simply kept. For
+//! multiplayer, a gun is bought in a crew lobby: its server signs a `Receipt`
+//! for it, which the multiplayer progress keeps, and a loadout carries it
+//! only while its session's server accepts the receipt (see `trust` and
+//! `carries`). The host takes a joiner's word for their bank, though.
+//!
 //! The Bulwark's paths all build on their riot shield:
 //! - Mirror plate: shots the shield stops bounce back at the station, weaker
 //!   and not always on target.
@@ -22,6 +29,13 @@
 //! on, with nothing to unlock:
 //! - Wide net: a hack takes the guards further from the crosshair.
 //! - Deep freeze: a blackout freezes longer, and burns the frozen guards.
+//! - Deadbolt: a blockade raised by an override holds longer.
+//!
+//! The Gunner's paths split between their two actives:
+//! - Focus lens: the laser fires longer and kicks less, from the first rank.
+//! - Feedback loop: every guard the laser kills keeps it firing a little
+//!   longer and takes some of its cooldown off.
+//! - Hot swap: with the spare gun, the guns not in hand reload themselves.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -31,8 +45,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::GameState;
 use crate::abilities::Active;
-use crate::class::{BLACKOUT_LIFE, HACK_RADIUS, LocalLoadout, PirateClass};
+use crate::class::{BLACKOUT_LIFE, HACK_RADIUS, LASER_LIFE, LocalLoadout, OVERRIDE_LIFE, PirateClass};
 use crate::net::{LocalPlayer, NetMode};
+use crate::guns::GunKind;
+use crate::trust::{AcceptedGuns, Receipt};
 use crate::player::Player;
 use crate::settings::config_file;
 
@@ -49,6 +65,14 @@ pub enum SkillPath {
     WideNet,
     /// Hacker: a blackout lasts longer and hurts the guards it freezes.
     DeepFreeze,
+    /// Gunner: the laser fires longer and kicks less.
+    FocusLens,
+    /// Gunner: the laser's kills keep it firing and shorten its cooldown.
+    Feedback,
+    /// Gunner: with the spare gun, holstered guns reload themselves.
+    HotSwap,
+    /// Hacker: a blockade raised by an override holds longer.
+    Deadbolt,
 }
 
 /// Credits to buy each rank of the mirror plate, first to last.
@@ -81,6 +105,49 @@ const DEEP_FREEZE_STEP: f32 = 0.4;
 /// top, over its whole 8 s, enough to finish a Sentry Drone and most of a
 /// Stalker, but only a fifth of a Brute.
 const DEEP_FREEZE_DPS: [f32; 10] = [1.5, 2.0, 2.5, 3.0, 3.5, 4.5, 5.0, 6.0, 7.0, 8.0];
+
+/// Credits to buy each rank of the focus lens, first to last.
+const FOCUS_LENS_COSTS: [u32; 10] = [1100, 1250, 1450, 1650, 1900, 2150, 2450, 2800, 3200, 3650];
+/// Seconds longer the laser fires with each rank.
+const FOCUS_LENS_STEP: f32 = 0.2;
+/// How much of the laser's kick each rank steadies: at the top, 40% is left.
+const FOCUS_LENS_STEADY: f32 = 0.06;
+
+/// Credits to buy each rank of the feedback loop, first to last.
+const FEEDBACK_COSTS: [u32; 6] = [1600, 2100, 2700, 3400, 4200, 5100];
+/// Seconds of beam each guard the laser kills adds, by rank.
+const FEEDBACK_EXTEND: [f32; 6] = [0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+/// Seconds each guard the laser kills takes off its cooldown, by rank.
+const FEEDBACK_REFUND: [f32; 6] = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0];
+
+/// Credits to buy each rank of the hot swap, first to last.
+const HOT_SWAP_COSTS: [u32; 8] = [1700, 1100, 1300, 1500, 1750, 2000, 2300, 2650];
+/// How fast a holstered gun reloads, as a share of its usual reload, by rank:
+/// past the sixth, faster than in hand.
+const HOT_SWAP_RATE: [f32; 8] = [0.35, 0.45, 0.55, 0.65, 0.75, 0.9, 1.05, 1.2];
+
+/// Credits to buy each rank of the deadbolt, first to last.
+const DEADBOLT_COSTS: [u32; 10] = [1200, 1350, 1550, 1750, 2000, 2300, 2600, 2950, 3350, 3800];
+/// Seconds longer a blockade raised by an override holds with each rank.
+const DEADBOLT_STEP: f32 = 1.2;
+
+/// A Gunner's laser at some rank of the focus lens.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct LaserStats {
+    /// Seconds it fires for.
+    pub life: f32,
+    /// The share of its kick left.
+    pub kick: f32,
+}
+
+/// A rank's feedback loop: what each guard the laser kills gives back.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct FeedbackStats {
+    /// Seconds more the beam fires.
+    pub extend: f32,
+    /// Seconds off the laser's cooldown.
+    pub refund: f32,
+}
 
 /// A hacker's blackout at some rank of the deep freeze.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -130,12 +197,23 @@ pub struct BastionStats {
 }
 
 impl SkillPath {
-    pub const ALL: [SkillPath; 5] = [Self::Reflect, Self::Siphon, Self::Bastion, Self::WideNet, Self::DeepFreeze];
+    pub const ALL: [SkillPath; 9] = [
+        Self::Reflect,
+        Self::Siphon,
+        Self::Bastion,
+        Self::WideNet,
+        Self::DeepFreeze,
+        Self::FocusLens,
+        Self::Feedback,
+        Self::HotSwap,
+        Self::Deadbolt,
+    ];
 
     pub fn class(self) -> PirateClass {
         match self {
             Self::Reflect | Self::Siphon | Self::Bastion => PirateClass::Bulwark,
-            Self::WideNet | Self::DeepFreeze => PirateClass::Hacker,
+            Self::WideNet | Self::DeepFreeze | Self::Deadbolt => PirateClass::Hacker,
+            Self::FocusLens | Self::Feedback | Self::HotSwap => PirateClass::Gunner,
         }
     }
 
@@ -146,13 +224,16 @@ impl SkillPath {
             Self::Reflect | Self::Siphon | Self::Bastion => Active::RiotShield,
             Self::WideNet => Active::Hack,
             Self::DeepFreeze => Active::Blackout,
+            Self::FocusLens | Self::Feedback => Active::Laser,
+            Self::HotSwap => Active::SpareGun,
+            Self::Deadbolt => Active::Override,
         }
     }
 
     /// Whether its first rank unlocks something new, rather than improving
     /// what the ability already does.
     pub fn unlocks(self) -> bool {
-        !matches!(self, Self::WideNet | Self::DeepFreeze)
+        !matches!(self, Self::WideNet | Self::DeepFreeze | Self::FocusLens | Self::Deadbolt)
     }
 
     /// A class's paths, in the order its tree shows them.
@@ -167,6 +248,10 @@ impl SkillPath {
             Self::Bastion => "BASTION",
             Self::WideNet => "WIDE NET",
             Self::DeepFreeze => "DEEP FREEZE",
+            Self::FocusLens => "FOCUS LENS",
+            Self::Feedback => "FEEDBACK LOOP",
+            Self::HotSwap => "HOT SWAP",
+            Self::Deadbolt => "DEADBOLT",
         }
     }
 
@@ -178,6 +263,10 @@ impl SkillPath {
             Self::Bastion => "Raising the riot shield bubbles the crewmates nearby",
             Self::WideNet => "A hack takes the guards further from the crosshair",
             Self::DeepFreeze => "A blackout freezes longer and burns the guards it holds",
+            Self::FocusLens => "The laser fires longer and kicks less",
+            Self::Feedback => "Laser kills extend the beam and cut its cooldown",
+            Self::HotSwap => "Guns in the holster reload themselves",
+            Self::Deadbolt => "An override holds its blockade longer",
         }
     }
 
@@ -193,6 +282,10 @@ impl SkillPath {
             Self::Bastion => &BASTION_COSTS,
             Self::WideNet => &WIDE_NET_COSTS,
             Self::DeepFreeze => &DEEP_FREEZE_COSTS,
+            Self::FocusLens => &FOCUS_LENS_COSTS,
+            Self::Feedback => &FEEDBACK_COSTS,
+            Self::HotSwap => &HOT_SWAP_COSTS,
+            Self::Deadbolt => &DEADBOLT_COSTS,
         }
     }
 
@@ -248,6 +341,28 @@ impl SkillPath {
                 }
                 Some(parts)
             }
+            Self::FocusLens => {
+                let s = ranks.laser();
+                Some(vec![
+                    words("Fires for "),
+                    stat(format!("{:.1}s", s.life)),
+                    words(", kick "),
+                    stat(format!("{:.0}%", s.kick * 100.0)),
+                ])
+            }
+            Self::Feedback => ranks.feedback().map(|s| {
+                vec![
+                    words("A kill: "),
+                    stat(format!("+{:.1}s", s.extend)),
+                    words(" of beam, "),
+                    stat(format!("-{:.1}s", s.refund)),
+                    words(" cooldown"),
+                ]
+            }),
+            Self::HotSwap => ranks.hot_swap().map(|rate| {
+                vec![words("Holstered guns reload at "), stat(format!("{:.0}%", rate * 100.0)), words(" speed")]
+            }),
+            Self::Deadbolt => Some(vec![words("An override holds a blockade for "), stat(format!("{:.1}s", ranks.override_life()))]),
         }
         .unwrap_or_default()
     }
@@ -331,6 +446,31 @@ impl SkillRanks {
             life: BLACKOUT_LIFE + DEEP_FREEZE_STEP * rank as f32,
             dps: self.index(SkillPath::DeepFreeze).map_or(0.0, |i| DEEP_FREEZE_DPS[i]),
         }
+    }
+
+    /// How long a laser fires and how much it kicks: `LASER_LIFE` and all of
+    /// it, longer and steadier with each rank of the focus lens.
+    pub fn laser(&self) -> LaserStats {
+        let rank = self.rank(SkillPath::FocusLens) as f32;
+        LaserStats { life: LASER_LIFE + FOCUS_LENS_STEP * rank, kick: 1.0 - FOCUS_LENS_STEADY * rank }
+    }
+
+    /// How long a blockade an override raises holds: `OVERRIDE_LIFE`, and
+    /// longer with each rank of the deadbolt.
+    pub fn override_life(&self) -> f32 {
+        OVERRIDE_LIFE + DEADBOLT_STEP * self.rank(SkillPath::Deadbolt) as f32
+    }
+
+    /// The feedback loop, if unlocked.
+    pub fn feedback(&self) -> Option<FeedbackStats> {
+        let i = self.index(SkillPath::Feedback)?;
+        Some(FeedbackStats { extend: FEEDBACK_EXTEND[i], refund: FEEDBACK_REFUND[i] })
+    }
+
+    /// The hot swap, if unlocked: how fast a holstered gun reloads, as a
+    /// share of its usual reload.
+    pub fn hot_swap(&self) -> Option<f32> {
+        Some(HOT_SWAP_RATE[self.index(SkillPath::HotSwap)?])
     }
 
     /// The bastion, if unlocked. Rank 1 is the unlock; each of the ten after
@@ -432,13 +572,19 @@ impl Progression {
     }
 }
 
-/// One progression: credits banked from runs and the ranks bought with them,
-/// every class's. Kept in the DOZD folder between launches.
+/// One progression: credits banked from runs and what they bought: ranks in
+/// every class's tree, and guns that have a price. Kept in the DOZD folder
+/// between launches.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct Progress {
     /// Credits banked and not yet spent.
     pub credits: u64,
     ranks: SkillRanks,
+    /// The guns with a price bought for good, in the order they were bought.
+    /// Solo only: multiplayer buys come with a server's `receipts`.
+    guns: Vec<GunKind>,
+    /// Multiplayer only: servers' receipts for the guns bought on them.
+    receipts: Vec<Receipt>,
 }
 
 impl Progress {
@@ -468,6 +614,39 @@ impl Progress {
         Ok(rank)
     }
 
+    /// Whether a pirate playing this progression can carry `gun`: every gun
+    /// without a price, and those bought.
+    pub fn owns(&self, gun: GunKind) -> bool {
+        gun.price().is_none() || self.guns.contains(&gun)
+    }
+
+    /// Spends credits on `gun`, for good. `Maxed` if there's nothing to buy:
+    /// it's free, or already bought.
+    pub fn buy_gun(&mut self, gun: GunKind) -> Result<(), BuyError> {
+        let price = gun.price().filter(|_| !self.owns(gun)).ok_or(BuyError::Maxed)?;
+        if self.credits < price as u64 {
+            return Err(BuyError::Short((price as u64 - self.credits) as u32));
+        }
+        self.credits -= price as u64;
+        self.guns.push(gun);
+        Ok(())
+    }
+
+    /// The servers' receipts for the guns bought for multiplayer.
+    pub fn receipts(&self) -> &[Receipt] {
+        &self.receipts
+    }
+
+    /// Keeps a server's receipt for a gun bought on it, unless it's kept
+    /// already. Returns whether it's new.
+    pub fn add_receipt(&mut self, receipt: Receipt) -> bool {
+        let new = !self.receipts.contains(&receipt);
+        if new {
+            self.receipts.push(receipt);
+        }
+        new
+    }
+
     /// Adds a run's take to the bank.
     pub fn bank(&mut self, credits: u32) {
         self.credits = self.credits.saturating_add(credits as u64);
@@ -483,13 +662,25 @@ impl Progress {
         config_file(name).and_then(|path| fs::read_to_string(path).ok()).map(|text| Self::parse(&text))
     }
 
-    /// `credits=N` and one `Path=rank` line each; unknown lines are skipped.
+    /// `credits=N`, one `Path=rank` line each, one `gun=Gun` line for each
+    /// gun bought solo and one `receipt=...` line for each receipt kept (see
+    /// `Receipt::to_text`); unknown or unreadable lines, guns without a price
+    /// and repeats are skipped.
     fn parse(text: &str) -> Self {
         let mut progress = Self::default();
         for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
             let (key, value) = (key.trim(), value.trim());
-            if key == "credits" {
+            if key == "receipt" {
+                if let Some(receipt) = Receipt::parse(value) {
+                    progress.add_receipt(receipt);
+                }
+            } else if key == "credits" {
                 progress.credits = value.parse().unwrap_or(0);
+            } else if key == "gun" {
+                let gun = GunKind::ALL.into_iter().find(|g| format!("{g:?}").eq_ignore_ascii_case(value));
+                if let Some(gun) = gun.filter(|&g| !progress.owns(g)) {
+                    progress.guns.push(gun);
+                }
             } else if let (Some(path), Ok(rank)) = (SkillPath::parse(key), value.parse::<u8>()) {
                 progress.ranks.set(path, rank);
             }
@@ -501,6 +692,12 @@ impl Progress {
         let mut text = format!("credits={}\n", self.credits);
         for (path, rank) in self.ranks.iter() {
             text.push_str(&format!("{path:?}={rank}\n"));
+        }
+        for gun in &self.guns {
+            text.push_str(&format!("gun={gun:?}\n"));
+        }
+        for receipt in &self.receipts {
+            text.push_str(&format!("receipt={}\n", receipt.to_text()));
         }
         text
     }
@@ -515,11 +712,22 @@ impl Progress {
     }
 }
 
+/// Whether a pirate in a session of `track` may carry `gun`: any gun without
+/// a price; solo, one `progress` bought; in multiplayer, one the session's
+/// server accepts (`accepted`), from the receipts it was shown.
+pub fn carries(track: Track, progress: &Progress, accepted: &AcceptedGuns, gun: GunKind) -> bool {
+    match track {
+        _ if gun.price().is_none() => true,
+        Track::Solo => progress.owns(gun),
+        Track::Multiplayer => accepted.0.contains(&gun),
+    }
+}
+
 /// Loads this machine's `Progression`, banks each run's payout into the
 /// progression of the session it was played in, saves it when it changes,
-/// and keeps the local loadout carrying the ranks of its class from the
-/// progression the session plays with. Part of the view: headless runs keep
-/// no progress.
+/// and keeps the local loadout carrying the ranks of its class, and only the
+/// guns it owns, from the progression the session plays with. Part of the
+/// view: headless runs keep no progress.
 pub struct ProgressPlugin;
 
 impl Plugin for ProgressPlugin {
@@ -568,14 +776,49 @@ fn save_progress(progression: Res<Progression>) {
 }
 
 /// Keeps the local loadout's ranks those bought for its class, in the
-/// progression of the session it's played in: solo out of a session.
-fn sync_loadout_skills(mode: Res<NetMode>, progression: Res<Progression>, mut loadout: ResMut<LocalLoadout>) {
-    if !mode.is_changed() && !progression.is_changed() && !loadout.is_changed() {
+/// progression of the session it's played in (solo out of a session), and
+/// its guns only those it `carries` there. A loadout left with no gun gets the
+/// blaster pistol. Guns set aside for a session that doesn't let them be
+/// carried (`benched`) come back, slots allowing, once it does: a gun bought
+/// solo sits out multiplayer sessions, not the solo raids after them, and a
+/// joiner's bought gun waits for the host to accept its receipt.
+fn sync_loadout_skills(
+    mode: Res<NetMode>,
+    progression: Res<Progression>,
+    accepted: Option<Res<AcceptedGuns>>,
+    mut loadout: ResMut<LocalLoadout>,
+    mut benched: Local<Vec<GunKind>>,
+) {
+    let accepted_changed = accepted.as_ref().is_some_and(|a| a.is_changed());
+    if !mode.is_changed() && !progression.is_changed() && !loadout.is_changed() && !accepted_changed {
         return;
     }
-    let ranks = progression.get(Track::of(&mode)).for_class(loadout.0.class);
+    let track = Track::of(&mode);
+    let progress = progression.get(track);
+    let accepted = accepted.as_deref().cloned().unwrap_or_default();
+    let carried = |gun: GunKind| carries(track, progress, &accepted, gun);
+    let ranks = progress.for_class(loadout.0.class);
     if loadout.0.skills != ranks {
         loadout.0.skills = ranks;
+    }
+    if loadout.0.guns.iter().any(|&gun| !carried(gun)) {
+        let guns = &mut loadout.0.guns;
+        for &gun in guns.iter().filter(|&&gun| !carried(gun)) {
+            if !benched.contains(&gun) {
+                benched.push(gun);
+            }
+        }
+        guns.retain(|&gun| carried(gun));
+        if guns.is_empty() {
+            guns.push(GunKind::BlasterPistol);
+        }
+    }
+    let back: Vec<GunKind> = benched.iter().copied().filter(|&gun| carried(gun)).collect();
+    for gun in back {
+        benched.retain(|&g| g != gun);
+        if !loadout.0.guns.contains(&gun) && !loadout.0.is_full() {
+            loadout.0.guns.push(gun);
+        }
     }
 }
 
@@ -595,6 +838,7 @@ mod tests {
         app.insert_resource(mode)
             .insert_resource(progression)
             .insert_resource(LocalLoadout(crate::class::Loadout::new(PirateClass::Bulwark)))
+            .init_resource::<AcceptedGuns>()
             .init_resource::<Banked>()
             .add_systems(Update, (sync_loadout_skills, bank_payout));
         app
@@ -660,6 +904,10 @@ mod tests {
         assert_eq!(SkillPath::Bastion.max_rank(), 11);
         assert_eq!(SkillPath::WideNet.max_rank(), 10);
         assert_eq!(SkillPath::DeepFreeze.max_rank(), 10);
+        assert_eq!(SkillPath::FocusLens.max_rank(), 10);
+        assert_eq!(SkillPath::Feedback.max_rank(), 6);
+        assert_eq!(SkillPath::HotSwap.max_rank(), 8);
+        assert_eq!(SkillPath::Deadbolt.max_rank(), 10);
         for path in SkillPath::ALL {
             assert_eq!(path.cost(0), None);
             assert_eq!(path.cost(path.max_rank() + 1), None);
@@ -692,9 +940,30 @@ mod tests {
             let at = |r| SkillRanks::default().with(SkillPath::DeepFreeze, r).blackout();
             assert!(at(rank + 1).life > at(rank).life && at(rank + 1).dps > at(rank).dps);
         }
+        for rank in 0..SkillPath::FocusLens.max_rank() {
+            let at = |r| SkillRanks::default().with(SkillPath::FocusLens, r).laser();
+            assert!(at(rank + 1).life > at(rank).life && at(rank + 1).kick < at(rank).kick);
+        }
+        for rank in 1..SkillPath::Feedback.max_rank() {
+            let at = |r| SkillRanks::default().with(SkillPath::Feedback, r).feedback().unwrap();
+            assert!(at(rank + 1).extend > at(rank).extend && at(rank + 1).refund > at(rank).refund);
+        }
+        for rank in 1..SkillPath::HotSwap.max_rank() {
+            let at = |r| SkillRanks::default().with(SkillPath::HotSwap, r).hot_swap().unwrap();
+            assert!(at(rank + 1) > at(rank));
+        }
+        for rank in 0..SkillPath::Deadbolt.max_rank() {
+            let at = |r| SkillRanks::default().with(SkillPath::Deadbolt, r).override_life();
+            assert!(at(rank + 1) > at(rank));
+        }
+        let top = SkillRanks::default().with(SkillPath::FocusLens, 10).laser();
+        assert!(top.kick > 0.0, "a lens steadies the beam, never stills it");
         let none = SkillRanks::default();
         assert!(none.reflect().is_none() && none.siphon().is_none() && none.bastion().is_none());
+        assert!(none.feedback().is_none() && none.hot_swap().is_none());
+        assert_eq!(none.laser(), LaserStats { life: LASER_LIFE, kick: 1.0 });
         assert_eq!((none.hack_radius(), none.blackout()), (HACK_RADIUS, BlackoutStats { life: BLACKOUT_LIFE, dps: 0.0 }));
+        assert_eq!(none.override_life(), OVERRIDE_LIFE);
     }
 
     #[test]
@@ -739,6 +1008,123 @@ mod tests {
         // Junk and ranks past the last are shrugged off.
         let odd = Progress::parse("credits=12\nReflect=99\nnonsense\nWhatever=3\n");
         assert_eq!((odd.credits, odd.rank(SkillPath::Reflect)), (12, 6));
+    }
+
+    #[test]
+    fn buying_a_gun_spends_credits_once() {
+        let price = GunKind::Annihilator.price().expect("it has a price");
+        let mut progress = Progress { credits: price as u64 - 1, ..default() };
+        assert!(!progress.owns(GunKind::Annihilator));
+        assert!(progress.owns(GunKind::BlasterPistol), "free guns are owned from the start");
+        assert_eq!(progress.buy_gun(GunKind::Annihilator), Err(BuyError::Short(1)));
+        assert!(!progress.owns(GunKind::Annihilator), "a failed buy changes nothing");
+        progress.credits += 101;
+        assert_eq!(progress.buy_gun(GunKind::Annihilator), Ok(()));
+        assert_eq!(progress.credits, 100);
+        assert!(progress.owns(GunKind::Annihilator));
+        assert_eq!(progress.buy_gun(GunKind::Annihilator), Err(BuyError::Maxed), "already owned");
+        assert_eq!(progress.buy_gun(GunKind::PulseRifle), Err(BuyError::Maxed), "free");
+        assert_eq!(progress.credits, 100);
+    }
+
+    #[test]
+    fn bought_guns_survive_a_save_and_load() {
+        let mut progress = Progress { credits: 99_999, ..default() };
+        progress.buy(SkillPath::Reflect).unwrap();
+        progress.buy_gun(GunKind::Annihilator).unwrap();
+        let text = progress.to_text();
+        assert_eq!(text.matches("gun=Annihilator").count(), 1, "{text}");
+        assert_eq!(Progress::parse(&text), progress);
+        // Junk, free guns and repeats are shrugged off.
+        let odd = Progress::parse("credits=5\ngun=Nonsense\ngun=\ngun=BlasterPistol\ngun=annihilator\ngun=Annihilator\n");
+        assert_eq!(odd.credits, 5);
+        assert_eq!(odd.guns, vec![GunKind::Annihilator]);
+        assert!(!Progress::parse("credits=5\ngun=Nonsense\n").owns(GunKind::Annihilator));
+    }
+
+    #[test]
+    fn a_loadout_only_carries_guns_its_progression_owns() {
+        let carrying = |app: &mut App, guns: &[GunKind]| {
+            app.world_mut().resource_mut::<LocalLoadout>().0.guns = guns.to_vec();
+            app.update();
+            app.world().resource::<LocalLoadout>().0.guns.clone()
+        };
+        let mut app = app(NetMode::Solo);
+        app.insert_resource(AcceptedGuns(vec![GunKind::Annihilator]));
+        let mixed = [GunKind::Annihilator, GunKind::PulseRifle];
+        assert_eq!(carrying(&mut app, &mixed), vec![GunKind::PulseRifle], "solo hasn't bought it");
+        assert_eq!(carrying(&mut app, &[GunKind::Annihilator]), vec![GunKind::BlasterPistol], "never empty-handed");
+
+        app.insert_resource(joined());
+        assert_eq!(carrying(&mut app, &mixed), mixed.to_vec(), "the session's server accepts it");
+        // Leaving the session for solo drops it again.
+        app.insert_resource(NetMode::Solo);
+        app.update();
+        assert_eq!(app.world().resource::<LocalLoadout>().0.guns, vec![GunKind::PulseRifle]);
+        // With nothing to strip, the loadout isn't touched.
+        let tick = app.world().resource_ref::<LocalLoadout>().last_changed();
+        app.world_mut().resource_mut::<Progression>().get_mut(Track::Solo).credits += 1;
+        app.update();
+        assert_eq!(app.world().resource_ref::<LocalLoadout>().last_changed(), tick);
+    }
+
+    #[test]
+    fn a_gun_sat_out_of_a_session_comes_back_after_it() {
+        let mut app = app(NetMode::Solo);
+        app.world_mut().resource_mut::<Progression>().get_mut(Track::Solo).guns.push(GunKind::Annihilator);
+        let carried = [GunKind::PulseRifle, GunKind::Annihilator];
+        app.world_mut().resource_mut::<LocalLoadout>().0.guns = carried.to_vec();
+        app.update();
+        let guns = |app: &App| app.world().resource::<LocalLoadout>().0.guns.clone();
+        assert_eq!(guns(&app), carried.to_vec(), "solo bought it");
+        app.insert_resource(joined());
+        app.update();
+        assert_eq!(guns(&app), vec![GunKind::PulseRifle], "multiplayer hasn't");
+        app.insert_resource(NetMode::Solo);
+        app.update();
+        assert_eq!(guns(&app), carried.to_vec(), "back for the solo raids after");
+    }
+
+    #[test]
+    fn receipts_survive_a_save_and_load() {
+        use crate::trust::Identity;
+        let (server, player) = (Identity::ephemeral(), Identity::ephemeral().public());
+        let receipt = Receipt::issue(&server, player, GunKind::Annihilator);
+        let mut progress = Progress { credits: 7, ..default() };
+        assert!(progress.add_receipt(receipt.clone()));
+        assert!(!progress.add_receipt(receipt.clone()), "kept once");
+        let text = progress.to_text();
+        assert_eq!(text.matches("receipt=").count(), 1, "{text}");
+        let back = Progress::parse(&text);
+        assert_eq!(back, progress);
+        assert!(back.receipts()[0].is_valid());
+        assert!(!back.owns(GunKind::Annihilator), "a receipt is no solo purchase");
+
+        // Repeats and unreadable lines are shrugged off.
+        let whole = receipt.to_text();
+        let (line, cut) = (format!("receipt={whole}\n"), &whole[..100]);
+        let odd = Progress::parse(&format!("credits=1\n{line}{line}receipt={cut}\nreceipt=\nreceipt=a:b:c:d\n"));
+        assert_eq!(odd.receipts(), [receipt]);
+    }
+
+    #[test]
+    fn a_multiplayer_loadout_follows_what_the_server_accepts() {
+        let guns = |app: &App| app.world().resource::<LocalLoadout>().0.guns.clone();
+        let mut app = app(joined());
+        // Bought solo: it counts for nothing in a session.
+        app.world_mut().resource_mut::<Progression>().get_mut(Track::Solo).guns.push(GunKind::Annihilator);
+        let carried = [GunKind::PulseRifle, GunKind::Annihilator];
+        app.world_mut().resource_mut::<LocalLoadout>().0.guns = carried.to_vec();
+        app.update();
+        assert_eq!(guns(&app), vec![GunKind::PulseRifle], "benched until the server accepts it");
+
+        app.insert_resource(AcceptedGuns(vec![GunKind::Annihilator]));
+        app.update();
+        assert_eq!(guns(&app), carried.to_vec(), "back once accepted");
+
+        app.insert_resource(AcceptedGuns::default());
+        app.update();
+        assert_eq!(guns(&app), vec![GunKind::PulseRifle], "and out again if it no longer is");
     }
 
     #[test]

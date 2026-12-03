@@ -1,13 +1,13 @@
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::abilities::{Passive, RICOCHET_CHANCE};
+use crate::abilities::{Active, Passive, RICOCHET_CHANCE};
 use crate::boss::Keeper;
 use crate::challenge::Rewards;
 use crate::class::{Boons, Laser, RIOT_COLOR, RiotShield, SUPPLY_CHANCE};
 use crate::combat::{
-    CrewHit, FxKind, Grenade, Health, Hurtbox, Knockback, Noise, NovaOrb, Projectile, ProjectileLook, Team, fx, spawn_grenade,
-    spawn_nova, spawn_projectile,
+    AntimatterShot, CrewHit, FxKind, Grenade, Health, Hurtbox, Knockback, Noise, NovaOrb, Projectile, ProjectileLook, Team, fx,
+    spawn_antimatter, spawn_grenade, spawn_nova, spawn_projectile,
 };
 use crate::enemies::Enemy;
 use crate::hud::{self, HudSlot, Meter};
@@ -16,6 +16,7 @@ use crate::net::{LocalPlayer, authority};
 use crate::perks::{PerkKind, Perks};
 use crate::player::{Aim, Controls, LocalAim, Player, PirateStatus};
 use crate::room::RoomGrid;
+use crate::skills::SkillRanks;
 use crate::{GameState, Hud, Rng};
 
 /// Where the gun is held relative to the player's origin.
@@ -56,6 +57,9 @@ pub enum GunKind {
     ArcCoil,
     GrenadeLauncher,
     NovaCannon,
+    /// Bought with banked credits (see `GunKind::price`): fires the
+    /// anti-matter the containers hold.
+    Annihilator,
 }
 
 /// How a gun turns a trigger pull into damage.
@@ -74,6 +78,10 @@ enum FireMode {
     /// within `radius`) and the arcs it lashes passing guards with, up to
     /// `arc_reach` away, scale with the cells it burned.
     Charge { cell_time: f32, radius: f32, arc_damage: f32, arc_reach: f32 },
+    /// A slow anti-matter round flying straight, that annihilates everything
+    /// of the other side within `radius` on the first wall, guard or shield
+    /// it meets, or at the end of its range.
+    Annihilate { radius: f32 },
 }
 
 pub struct GunStats {
@@ -261,8 +269,36 @@ const NOVA_CANNON: GunStats = GunStats {
     reload_time: 2.6,
 };
 
+/// The Annihilator's anti-matter: the containers' violet.
+const ANTIMATTER: Color = Color::srgb(0.85, 0.35, 1.0);
+
+const ANNIHILATOR: GunStats = GunStats {
+    name: "Annihilator",
+    role: "anti-matter, huge blast",
+    mode: FireMode::Annihilate { radius: 48.0 },
+    sprite: "sprites/guns/annihilator.png",
+    look: ProjectileLook::AntimatterOrb,
+    color: ANTIMATTER,
+    cooldown: 1.1,
+    automatic: false,
+    pellets: 1,
+    spread: 0.0,
+    // The round's drift, in pixels per second.
+    speed: 150.0,
+    range: 240.0,
+    damage: 170.0,
+    knockback: 320.0,
+    pierce: false,
+    magazine: 2,
+    reserve: Some(4),
+    reload_time: 2.8,
+};
+
+/// Banked credits to buy the Annihilator for good.
+const ANNIHILATOR_PRICE: u32 = 15_000;
+
 impl GunKind {
-    pub const ALL: [GunKind; 7] = [
+    pub const ALL: [GunKind; 8] = [
         Self::BlasterPistol,
         Self::ScatterCannon,
         Self::PulseRifle,
@@ -270,6 +306,7 @@ impl GunKind {
         Self::ArcCoil,
         Self::GrenadeLauncher,
         Self::NovaCannon,
+        Self::Annihilator,
     ];
 
     pub fn stats(self) -> &'static GunStats {
@@ -281,6 +318,17 @@ impl GunKind {
             Self::ArcCoil => &ARC_COIL,
             Self::GrenadeLauncher => &GRENADE_LAUNCHER,
             Self::NovaCannon => &NOVA_CANNON,
+            Self::Annihilator => &ANNIHILATOR,
+        }
+    }
+
+    /// Banked credits to buy it for good, in each progression (solo and
+    /// multiplayer apart), before it can be carried; `None` for the guns every
+    /// pirate has from the start.
+    pub fn price(self) -> Option<u32> {
+        match self {
+            Self::Annihilator => Some(ANNIHILATOR_PRICE),
+            _ => None,
         }
     }
 
@@ -305,6 +353,7 @@ impl GunKind {
             Self::ArcCoil => 1.0,
             Self::GrenadeLauncher => 3.5,
             Self::NovaCannon => 6.0,
+            Self::Annihilator => 7.0,
         }
     }
 }
@@ -315,6 +364,26 @@ struct Gun {
     ammo: u32,
     /// Rounds left to reload from; `None` is unlimited.
     spare: Option<u32>,
+    /// Host only: seconds of reload done on it in the holster, by a hot swap.
+    #[serde(skip)]
+    holstered: f32,
+}
+
+impl Gun {
+    /// Whether a reload would put rounds in it.
+    fn can_reload(&self) -> bool {
+        self.ammo < self.kind.stats().magazine && self.spare.is_none_or(|s| s > 0)
+    }
+
+    /// Tops the magazine up from the spare rounds.
+    fn load(&mut self) {
+        let wanted = self.kind.stats().magazine - self.ammo;
+        let loaded = self.spare.map_or(wanted, |s| s.min(wanted));
+        self.ammo += loaded;
+        if let Some(spare) = &mut self.spare {
+            *spare -= loaded;
+        }
+    }
 }
 
 /// The guns a pirate is carrying and the state of the one in hand.
@@ -343,6 +412,7 @@ impl Arsenal {
                     kind,
                     ammo: kind.stats().magazine,
                     spare: kind.stats().reserve,
+                    holstered: 0.0,
                 })
                 .collect(),
             current: 0,
@@ -403,6 +473,14 @@ impl Arsenal {
 
     fn select(&mut self, index: usize) {
         if index != self.current && index < self.guns.len() {
+            // A reload cut short by the swap carries on in the holster, for
+            // a Gunner who hot swaps.
+            let current = self.current;
+            if let Some(left) = self.reloading {
+                let gun = &mut self.guns[current];
+                gun.holstered = (gun.kind.stats().reload_time - left).max(0.0);
+            }
+            self.guns[index].holstered = 0.0;
             self.current = index;
             self.reloading = None;
             self.burst_left = 0;
@@ -423,10 +501,25 @@ impl Arsenal {
     }
 
     fn start_reload(&mut self) {
-        let gun = self.gun();
-        let has_spare = gun.spare.is_none_or(|s| s > 0);
-        if self.reloading.is_none() && gun.ammo < gun.kind.stats().magazine && has_spare {
-            self.reloading = Some(gun.kind.stats().reload_time);
+        if self.reloading.is_none() && self.gun().can_reload() {
+            self.reloading = Some(self.gun().kind.stats().reload_time);
+        }
+    }
+
+    /// Reloads the guns not in hand, `dt` seconds' worth at `rate` of their
+    /// usual speed: a Gunner's hot swap.
+    fn reload_holstered(&mut self, dt: f32, rate: f32) {
+        let current = self.current;
+        for (i, gun) in self.guns.iter_mut().enumerate() {
+            if i == current || !gun.can_reload() {
+                gun.holstered = 0.0;
+                continue;
+            }
+            gun.holstered += dt * rate;
+            if gun.holstered >= gun.kind.stats().reload_time {
+                gun.load();
+                gun.holstered = 0.0;
+            }
         }
     }
 }
@@ -514,25 +607,27 @@ pub(crate) fn switch_gun(mut players: Query<(&Player, &Health, &Controls, &mut A
     }
 }
 
-fn reload(time: Res<Time>, mut players: Query<(&Player, &Health, &Controls, &mut Arsenal)>) {
-    for (player, health, controls, mut arsenal) in &mut players {
+/// Reloads the gun in hand when asked or run dry and, for a Gunner with the
+/// spare gun and a hot swap, the guns in the holster as well.
+fn reload(time: Res<Time>, mut players: Query<(&Player, &Health, &Controls, &mut Arsenal, Option<&SkillRanks>)>) {
+    let dt = time.delta_secs();
+    for (player, health, controls, mut arsenal, ranks) in &mut players {
         if !can_act(player, health) {
             continue;
+        }
+        if player.active == Some(Active::SpareGun)
+            && let Some(rate) = ranks.and_then(SkillRanks::hot_swap)
+        {
+            arsenal.reload_holstered(dt, rate);
         }
         if controls.reload {
             arsenal.start_reload();
         }
         if let Some(left) = arsenal.reloading {
-            let left = left - time.delta_secs();
+            let left = left - dt;
             if left <= 0.0 {
                 let current = arsenal.current;
-                let gun = &mut arsenal.guns[current];
-                let wanted = gun.kind.stats().magazine - gun.ammo;
-                let loaded = gun.spare.map_or(wanted, |s| s.min(wanted));
-                gun.ammo += loaded;
-                if let Some(spare) = &mut gun.spare {
-                    *spare -= loaded;
-                }
+                arsenal.guns[current].load();
                 arsenal.reloading = None;
             } else {
                 arsenal.reloading = Some(left);
@@ -735,6 +830,24 @@ fn fire(
                     },
                     muzzle,
                     0.5 + 0.5 * power,
+                );
+                fx(&mut commands, FxKind::MuzzleFlash, muzzle, aim_angle, stats.color);
+            }
+
+            FireMode::Annihilate { radius } => {
+                spawn_antimatter(
+                    &mut commands,
+                    AntimatterShot {
+                        team: Team::Player,
+                        owner: Some(player.owner),
+                        velocity: aim.dir * stats.speed,
+                        remaining: stats.range,
+                        damage,
+                        radius,
+                        knockback: stats.knockback,
+                        color: stats.color,
+                    },
+                    muzzle,
                 );
                 fx(&mut commands, FxKind::MuzzleFlash, muzzle, aim_angle, stats.color);
             }
@@ -1057,6 +1170,114 @@ mod tests {
         let before: Vec<_> = arsenal.guns.iter().map(|g| (g.ammo, g.spare)).collect();
         arsenal.resupply();
         assert_eq!(before, arsenal.guns.iter().map(|g| (g.ammo, g.spare)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_hot_swap_reloads_the_holstered_guns_only() {
+        let mut arsenal = Arsenal::new(&[GunKind::BlasterPistol, GunKind::PulseRifle]);
+        for gun in &mut arsenal.guns {
+            gun.ammo = 0;
+        }
+        let rifle = GunKind::PulseRifle.stats();
+        // Half its reload's worth at half speed: a quarter done.
+        arsenal.reload_holstered(rifle.reload_time / 2.0, 0.5);
+        assert_eq!(arsenal.guns[1].ammo, 0);
+        arsenal.reload_holstered(rifle.reload_time * 1.5, 0.5);
+        assert_eq!(arsenal.guns[1].ammo, rifle.magazine);
+        assert_eq!(arsenal.guns[1].spare, rifle.reserve.map(|r| r - rifle.magazine), "from its spare rounds");
+        assert_eq!(arsenal.guns[0].ammo, 0, "the gun in hand reloads only by hand");
+        assert_eq!(arsenal.reloading, None);
+    }
+
+    #[test]
+    fn a_reload_cut_short_by_a_swap_carries_on_in_the_holster() {
+        let mut arsenal = Arsenal::new(&[GunKind::PulseRifle, GunKind::BlasterPistol]);
+        let rifle = GunKind::PulseRifle.stats();
+        arsenal.guns[0].ammo = 0;
+        // Three quarters through its reload, the rifle goes back in the holster.
+        arsenal.reloading = Some(rifle.reload_time / 4.0);
+        arsenal.select(1);
+        arsenal.reload_holstered(rifle.reload_time / 4.0 - 0.01, 1.0);
+        assert_eq!(arsenal.guns[0].ammo, 0);
+        arsenal.reload_holstered(0.02, 1.0);
+        assert_eq!(arsenal.guns[0].ammo, rifle.magazine, "finished in the holster");
+        // Drawn again, it starts any reload afresh.
+        arsenal.guns[0].ammo = 0;
+        arsenal.reload_holstered(rifle.reload_time / 2.0, 1.0);
+        arsenal.select(0);
+        assert_eq!(arsenal.guns[0].holstered, 0.0);
+    }
+
+    #[test]
+    fn only_a_gunner_with_the_spare_gun_hot_swaps() {
+        let hot_swapped = |class: PirateClass, active: Active| {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(0.5)))
+                .add_systems(Update, reload);
+            let player = Player {
+                owner: HOST_ID,
+                class,
+                passive: Passive::Supply,
+                active: Some(active),
+                slot: 0,
+                credits: 0,
+                items: 0,
+                status: PirateStatus::Active,
+                left_early: false,
+                payout: 0,
+                deck: 0,
+                name: String::new(),
+            };
+            let mut arsenal = Arsenal::new(&[GunKind::BlasterPistol, GunKind::PulseRifle]);
+            arsenal.guns[1].ammo = 0;
+            let ranks = SkillRanks::default().with(crate::skills::SkillPath::HotSwap, 8);
+            let pirate = app.world_mut().spawn((player, Health::new(100.0, 0.0), Controls::default(), arsenal, ranks)).id();
+            for _ in 0..12 {
+                app.update();
+            }
+            app.world().get::<Arsenal>(pirate).unwrap().guns[1].ammo > 0
+        };
+        assert!(hot_swapped(PirateClass::Gunner, Active::SpareGun));
+        assert!(!hot_swapped(PirateClass::Gunner, Active::Laser), "a laser Gunner gets nothing from it");
+    }
+
+    /// The Annihilator fires one anti-matter round, its own, for one round
+    /// of the magazine. A Hacker, so no Gunner's supply spares the round.
+    #[test]
+    fn the_annihilator_fires_anti_matter() {
+        let mut app = App::new();
+        let loadout = Loadout { guns: vec![GunKind::Annihilator], ..Loadout::new(PirateClass::Hacker) };
+        app.add_plugins((MinimalPlugins, StatesPlugin))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(1.0 / 60.0)))
+            .add_plugins(GamePlugins)
+            .insert_resource(Loadouts([(HOST_ID, loadout)].into_iter().collect()))
+            .insert_resource(NextSeed(7))
+            .insert_resource(Rng::new(7));
+        app.world_mut().trigger(StartSession(NetMode::Solo));
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(*app.world().resource::<State<GameState>>().get(), GameState::Playing);
+
+        let mut pirates = app.world_mut().query::<(&mut Controls, &Arsenal)>();
+        let (mut controls, arsenal) = pirates.single_mut(app.world_mut()).unwrap();
+        assert_eq!(arsenal.gun().kind, GunKind::Annihilator);
+        assert_eq!(arsenal.gun().ammo, ANNIHILATOR.magazine);
+        controls.fire = true;
+        controls.fire_pressed = true;
+        app.update();
+
+        let mut shots = app.world_mut().query::<(&AntimatterShot, &ProjectileLook)>();
+        let fired: Vec<_> = shots.iter(app.world()).collect();
+        assert_eq!(fired.len(), 1, "one round");
+        let (shot, look) = fired[0];
+        assert_eq!(shot.owner, Some(HOST_ID));
+        assert_eq!((shot.team, shot.radius, shot.remaining), (Team::Player, 48.0, ANNIHILATOR.range));
+        assert!(matches!(look, ProjectileLook::AntimatterOrb));
+        let arsenal = app.world_mut().query::<&Arsenal>().single(app.world()).unwrap();
+        assert_eq!(arsenal.gun().ammo, ANNIHILATOR.magazine - 1, "a round spent");
+        assert_eq!(app.world_mut().query::<&Projectile>().iter(app.world()).count(), 0, "no plain shots");
     }
 
     /// A challenge's damage reward multiplies a pirate's shots on top of their

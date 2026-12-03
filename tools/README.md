@@ -52,7 +52,7 @@ credits; the final group each get `round((pool + bonus) / finishers)`; dead
 and still-in pirates get 0, and on a wipe `pool` and `bonus` are 0.
 
 Every row also implicitly reflects whatever else was passed to `headless`
-that run (`--crew`, `--bot`, `--boss`, `--hz`, `--time`) — those aren't repeated per
+that run (`--crew`, `--gun`, `--bot`, `--boss`, `--hz`, `--time`) — those aren't repeated per
 row since a single invocation holds them constant across its batch. If you
 sweep more than one of them, carry the value into the CSV yourself (e.g. a
 second column from the sweep script) since the binary doesn't know it's

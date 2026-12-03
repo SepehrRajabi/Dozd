@@ -11,7 +11,7 @@ use crate::challenge::Challenge;
 use crate::combat::{Health, Noise};
 use crate::deckgen::{self, Layout};
 use crate::enemies::{Enemy, EnemyKind, spawn_enemy};
-use crate::kiosk::{spawn_tank, spawn_vending};
+use crate::kiosk::{spawn_blockade, spawn_tank, spawn_vending};
 use crate::loot::{LootKind, spawn_loot};
 use crate::mission::MissionStatus;
 use crate::net::{NetMode, authority};
@@ -34,6 +34,7 @@ const CARRIED_HALF: f32 = 6.0;
 // guards: d sentry drone, s stalker, h warden, b brute, g herald, z conductor
 // perks: 1 overdrive, 2 nano patch, 3 shock field, 4 cloak, 5 recharge, 6 resupply
 // fixtures (bought with the haul): m vending machine, a anti-matter container
+// Blockades take no tile of their own: `Layout::blockades` lists the doorways.
 
 pub struct RoomPlugin;
 
@@ -104,6 +105,37 @@ pub struct RoomGrid {
     pub vault_room: Rect,
     /// Gate tiles let things through (see `breach.rs`, which keeps this in step).
     gate_open: bool,
+    /// The deck's blockades, across doorways where corridors meet rooms.
+    pub blockades: Vec<BlockadeSpot>,
+    /// Host only: tiles a raised blockade bars to the station's guards, one
+    /// flag per tile, row by row (see `kiosk.rs`, which keeps this in step).
+    barred: Vec<bool>,
+    /// The same tiles, in order, to tell when they change.
+    barred_tiles: Vec<(usize, usize)>,
+    /// Goes up each time the barred tiles change, so the guards' paths are
+    /// worked out again.
+    bars: u32,
+}
+
+/// Who is getting about the deck: a blockade only stops the station's guards.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Walker {
+    /// The crew, hacked guards, and anything else a blockade lets through.
+    #[default]
+    Crew,
+    /// The station's guards, whom a raised blockade keeps out.
+    Guard,
+}
+
+/// Where a blockade stands, in world space and on the grid.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockadeSpot {
+    /// The middle of its two tiles.
+    pub centre: Vec2,
+    /// Its two tiles share a column: it runs up and down, in a room's left
+    /// or right wall.
+    pub vertical: bool,
+    pub tiles: [(usize, usize); 2],
 }
 
 /// Where the vault room's gate is, and what's around it, in world space.
@@ -162,6 +194,45 @@ impl RoomGrid {
         }
     }
 
+    /// `is_open`, for `walker`: a guard can't get into a barred tile.
+    fn is_open_for(&self, walker: Walker, col: usize, row: usize) -> bool {
+        self.is_open(col, row) && !(walker == Walker::Guard && self.is_barred(col, row))
+    }
+
+    /// Whether a raised blockade bars this tile to the station's guards.
+    pub fn is_barred(&self, col: usize, row: usize) -> bool {
+        self.barred.get(row * self.cols() + col).copied().unwrap_or(false)
+    }
+
+    /// Whether `p` is on a tile a raised blockade bars.
+    pub fn barred_at(&self, p: Vec2) -> bool {
+        self.tile_of(p).is_some_and(|(c, r)| self.is_barred(c, r))
+    }
+
+    /// Bars exactly `tiles` to the station's guards, lifting any others.
+    /// Changes nothing, `bars` included, if they're barred already.
+    pub fn set_barred(&mut self, tiles: impl IntoIterator<Item = (usize, usize)>) {
+        let mut tiles: Vec<(usize, usize)> = tiles.into_iter().filter(|&(c, r)| c < self.cols() && r < self.rows()).collect();
+        tiles.sort_unstable();
+        tiles.dedup();
+        if tiles == self.barred_tiles {
+            return;
+        }
+        let cols = self.cols();
+        self.barred.clear();
+        self.barred.resize(cols * self.rows(), false);
+        for &(c, r) in &tiles {
+            self.barred[r * cols + c] = true;
+        }
+        self.barred_tiles = tiles;
+        self.bars = self.bars.wrapping_add(1);
+    }
+
+    /// The tiles raised blockades bar, in order.
+    pub fn barred_tiles(&self) -> &[(usize, usize)] {
+        &self.barred_tiles
+    }
+
     /// Floor as drawn: like `is_open`, but the gate always counts.
     fn is_floor(&self, col: usize, row: usize) -> bool {
         deckgen::is_open(self.tiles[row][col])
@@ -186,14 +257,29 @@ impl RoomGrid {
 
     /// True if an axis-aligned box centred at `center` overlaps any solid tile.
     pub fn collides(&self, center: Vec2, half: Vec2) -> bool {
-        [
-            Vec2::new(-half.x, -half.y),
-            Vec2::new(half.x, -half.y),
-            Vec2::new(-half.x, half.y),
-            Vec2::new(half.x, half.y),
-        ]
-        .iter()
-        .any(|&o| self.is_solid_at(center + o))
+        self.collides_as(Walker::Crew, center, half)
+    }
+
+    /// `collides`, for `walker`: to a guard, barred tiles are solid too.
+    pub fn collides_as(&self, walker: Walker, center: Vec2, half: Vec2) -> bool {
+        corners(half).any(|o| {
+            let p = center + o;
+            self.is_solid_at(p) || (walker == Walker::Guard && self.barred_at(p))
+        })
+    }
+
+    /// Whether a box `half` across can walk straight from `from` to `to`
+    /// without touching a barred tile. Walls aren't its business: that's
+    /// `line_of_sight`.
+    pub fn unbarred_walk(&self, from: Vec2, to: Vec2, half: Vec2) -> bool {
+        if self.barred_tiles.is_empty() {
+            return true;
+        }
+        let steps = (from.distance(to) / 4.0).ceil().max(1.0) as u32;
+        (0..=steps).all(|i| {
+            let p = from.lerp(to, i as f32 / steps as f32);
+            corners(half).all(|o| !self.barred_at(p + o))
+        })
     }
 
     pub fn line_of_sight(&self, from: Vec2, to: Vec2) -> bool {
@@ -203,18 +289,24 @@ impl RoomGrid {
 
     /// Moves a box by `delta`, resolving each axis separately so it slides along walls.
     pub fn slide(&self, pos: Vec2, delta: Vec2, half: Vec2) -> Vec2 {
+        self.slide_as(Walker::Crew, pos, delta, half)
+    }
+
+    /// `slide`, for `walker`: a guard slides along a raised blockade as along
+    /// a wall.
+    pub fn slide_as(&self, walker: Walker, pos: Vec2, delta: Vec2, half: Vec2) -> Vec2 {
         let mut pos = pos;
         for step in [Vec2::new(delta.x, 0.0), Vec2::new(0.0, delta.y)] {
-            if !self.collides(pos + step, half) {
+            if !self.collides_as(walker, pos + step, half) {
                 pos += step;
             }
         }
         pos
     }
 
-    /// Open 8-way neighbours; diagonals are only allowed when both sides are open,
-    /// so paths never clip wall corners.
-    fn neighbors(&self, col: usize, row: usize) -> impl Iterator<Item = (usize, usize, u16)> + '_ {
+    /// Open 8-way neighbours for `walker`; diagonals are only allowed when
+    /// both sides are open, so paths never clip wall corners.
+    fn neighbors(&self, col: usize, row: usize, walker: Walker) -> impl Iterator<Item = (usize, usize, u16)> + '_ {
         const DIRS: [(i32, i32, u16); 8] = [
             (1, 0, 10),
             (-1, 0, 10),
@@ -234,14 +326,21 @@ impl RoomGrid {
             let (c, r) = (c as usize, r as usize);
             let diagonal_ok = dc == 0
                 || dr == 0
-                || (self.is_open((col as i32 + dc) as usize, row) && self.is_open(col, (row as i32 + dr) as usize));
-            (self.is_open(c, r) && diagonal_ok).then_some((c, r, cost))
+                || (self.is_open_for(walker, (col as i32 + dc) as usize, row) && self.is_open_for(walker, col, (row as i32 + dr) as usize));
+            (self.is_open_for(walker, c, r) && diagonal_ok).then_some((c, r, cost))
         })
     }
 }
 
+/// A box's four corners, from its centre.
+fn corners(half: Vec2) -> impl Iterator<Item = Vec2> {
+    [Vec2::new(-half.x, -half.y), Vec2::new(half.x, -half.y), Vec2::new(-half.x, half.y), Vec2::new(half.x, half.y)].into_iter()
+}
+
 /// Path distance from every tile to the nearest living pirate, so any number of
-/// enemies can navigate around walls with one pass per crew move.
+/// enemies can navigate around walls with one pass per crew move. The
+/// resource is the station's guards' (`Walker::Guard`), so it goes round
+/// raised blockades; one from `toward` is the crew's, and goes through them.
 #[derive(Resource, Default)]
 pub struct FlowField {
     /// Path cost from each tile, row by row, to the nearest target
@@ -251,6 +350,10 @@ pub struct FlowField {
     targets: Vec<(usize, usize)>,
     /// Whether the vault gate was open when this was worked out.
     gate_open: bool,
+    /// Whose paths these are.
+    walker: Walker,
+    /// `RoomGrid::bars` when this was worked out.
+    bars: u32,
 }
 
 /// One more than the dearest step between tiles (a diagonal, 14): enough
@@ -268,14 +371,20 @@ impl FlowField {
             return None;
         }
         let (c, r, _) = grid
-            .neighbors(col, row)
+            .neighbors(col, row, self.walker)
             .min_by_key(|&(c, r, _)| self.dist[r * self.cols + c])?;
         (grid.tile_center(c, r) - from).try_normalize()
     }
 
-    /// Paths to the nearest of `targets` (tiles), over the whole deck.
+    /// The crew's paths to the nearest of `targets` (tiles), over the whole
+    /// deck, through blockades raised or not.
     pub fn toward(grid: &RoomGrid, targets: Vec<(usize, usize)>) -> Self {
-        let mut field = Self::default();
+        Self::toward_as(grid, targets, Walker::Crew)
+    }
+
+    /// `walker`'s paths to the nearest of `targets` (tiles), over the whole deck.
+    pub fn toward_as(grid: &RoomGrid, targets: Vec<(usize, usize)>, walker: Walker) -> Self {
+        let mut field = Self { walker, ..default() };
         field.rebuild(grid, targets);
         field
     }
@@ -307,7 +416,7 @@ impl FlowField {
                 if usize::from(self.dist[row * cols + col]) != cost {
                     continue;
                 }
-                for (c, r, step) in grid.neighbors(col, row) {
+                for (c, r, step) in grid.neighbors(col, row, self.walker) {
                     let next = cost + usize::from(step);
                     let slot = &mut self.dist[r * cols + c];
                     if next < usize::from(*slot) {
@@ -324,9 +433,13 @@ impl FlowField {
         }
         self.targets = targets;
         self.gate_open = grid.gate_open;
+        self.bars = grid.bars;
     }
 }
 
+/// Keeps the station's guards' paths to the crew up to date: when the crew
+/// moves to other tiles, the gate opens or shuts, or a blockade goes up or
+/// drops.
 fn update_flow_field(
     grid: Res<RoomGrid>,
     mut field: ResMut<FlowField>,
@@ -339,7 +452,9 @@ fn update_flow_field(
         .collect();
     targets.sort_unstable();
     targets.dedup();
-    if field.targets != targets || field.gate_open != grid.gate_open {
+    let stale = field.walker != Walker::Guard || field.gate_open != grid.gate_open || field.bars != grid.bars;
+    if field.targets != targets || stale {
+        field.walker = Walker::Guard;
         field.rebuild(&grid, targets);
     }
 }
@@ -474,7 +589,16 @@ fn build_grid(layout: Layout) -> RoomGrid {
             Rect::from_corners(at((x, y + h - 1)) - half, at((x + w - 1, y)) + half)
         },
         gate_open: false,
+        blockades: Vec::new(),
+        barred: vec![false; rows * cols],
+        barred_tiles: Vec::new(),
+        bars: 0,
     };
+    grid.blockades = layout
+        .blockades
+        .iter()
+        .map(|&[a, b]| BlockadeSpot { centre: (at(a) + at(b)) / 2.0, vertical: a.0 == b.0, tiles: [a, b] })
+        .collect();
     grid.crew_spawn = grid.tile_center(layout.spawn.0, layout.spawn.1);
     // The vault is 2x2 tiles from its top-left one.
     grid.vault = layout
@@ -488,7 +612,7 @@ fn build_grid(layout: Layout) -> RoomGrid {
                 'v' => grid.spawn_points.push(pos),
                 'D' => {
                     let inside = grid
-                        .neighbors(col, row)
+                        .neighbors(col, row, Walker::Crew)
                         .next()
                         .map(|(c, r, _)| grid.tile_center(c, r));
                     grid.spawn_points.extend(inside);
@@ -908,11 +1032,14 @@ fn panel(col: usize, row: usize, salt: u32, weights: &[u32], accent: Option<usiz
     }
 }
 
-/// Places loot, guards, the vault, its gate and its keeper. Host only; everyone
-/// else receives them by replication.
+/// Places loot, guards, the vault, its gate and its keeper, and the deck's
+/// blockades, down. Host only; everyone else receives them by replication.
 fn populate(commands: &mut Commands, grid: &RoomGrid, seed: u32, deck: u8) {
     if let Some(pos) = grid.vault {
         spawn_vault(commands, pos, deck);
+    }
+    for spot in &grid.blockades {
+        spawn_blockade(commands, spot.centre, spot.vertical, deck);
     }
     spawn_breach(commands, &grid.gate, deck);
     spawn_keeper(commands, grid.gate.keeper, deck, KeeperKind::pick(seed, deck));
@@ -974,7 +1101,7 @@ mod tests {
     use super::*;
 
     /// The plain Dijkstra over a heap that `FlowField::rebuild` must agree with.
-    fn heap_paths(grid: &RoomGrid, targets: &[(usize, usize)]) -> Vec<u16> {
+    fn heap_paths(grid: &RoomGrid, targets: &[(usize, usize)], walker: Walker) -> Vec<u16> {
         let cols = grid.cols();
         let mut dist = vec![u16::MAX; cols * grid.rows()];
         let mut queue = BinaryHeap::new();
@@ -986,7 +1113,7 @@ mod tests {
             if d > dist[row * cols + col] {
                 continue;
             }
-            for (c, r, cost) in grid.neighbors(col, row) {
+            for (c, r, cost) in grid.neighbors(col, row, walker) {
                 let nd = d + cost;
                 if nd < dist[r * cols + c] {
                     dist[r * cols + c] = nd;
@@ -1016,10 +1143,92 @@ mod tests {
                         targets.sort_unstable();
                         targets.dedup();
                         field.rebuild(&grid, targets.clone());
-                        assert_eq!(field.dist, heap_paths(&grid, &targets), "seed {seed} deck {deck} gate {gate} targets {targets:?}");
+                        assert_eq!(field.dist, heap_paths(&grid, &targets, Walker::Crew), "seed {seed} deck {deck} gate {gate} targets {targets:?}");
                     }
                 }
             }
         }
+    }
+
+    impl FlowField {
+        fn dist_at(&self, (col, row): (usize, usize)) -> u16 {
+            self.dist[row * self.cols + col]
+        }
+    }
+
+    /// The floor tiles either side of a blockade, level with its first tile:
+    /// one way, then the other.
+    fn either_side(spot: &BlockadeSpot) -> [(usize, usize); 2] {
+        let (c, r) = spot.tiles[0];
+        if spot.vertical { [(c - 1, r), (c + 1, r)] } else { [(c, r - 1), (c, r + 1)] }
+    }
+
+    #[test]
+    fn decks_have_their_blockades() {
+        let grid = build_grid(deckgen::generate(7, 1, 3));
+        assert_eq!(grid.blockades.len(), 3);
+        for spot in &grid.blockades {
+            let [a, b] = spot.tiles;
+            assert_eq!(spot.centre, (grid.tile_center(a.0, a.1) + grid.tile_center(b.0, b.1)) / 2.0);
+            assert_eq!(spot.vertical, a.0 == b.0);
+            for (c, r) in either_side(spot) {
+                assert!(grid.is_open(c, r));
+            }
+        }
+    }
+
+    #[test]
+    fn barring_tiles_counts_changes_only() {
+        let mut grid = build_grid(deckgen::generate(7, 0, 3));
+        let tiles = grid.blockades[0].tiles;
+        assert_eq!(grid.bars, 0);
+        grid.set_barred(tiles);
+        assert_eq!(grid.bars, 1);
+        assert!(grid.is_barred(tiles[0].0, tiles[0].1) && grid.is_barred(tiles[1].0, tiles[1].1));
+        grid.set_barred([tiles[1], tiles[0]]);
+        assert_eq!(grid.bars, 1, "the same tiles");
+        grid.set_barred([]);
+        assert_eq!(grid.bars, 2);
+        assert!(!grid.is_barred(tiles[0].0, tiles[0].1));
+        assert!(grid.barred_tiles().is_empty());
+    }
+
+    #[test]
+    fn a_raised_blockade_bars_guards_and_never_the_crew() {
+        let (mut detours, mut sealed) = (0, 0);
+        for seed in 1..=20 {
+            for deck in 0..3 {
+                let mut grid = build_grid(deckgen::generate(seed, deck, 3));
+                for i in 0..grid.blockades.len() {
+                    let spot = grid.blockades[i];
+                    let [here, there] = either_side(&spot);
+                    let msg = format!("seed {seed} deck {deck} blockade {:?}", spot.tiles);
+                    grid.set_barred([]);
+                    let open = FlowField::toward_as(&grid, vec![there], Walker::Guard).dist_at(here);
+                    grid.set_barred(spot.tiles);
+                    // The crew's paths go straight through.
+                    let crew = FlowField::toward(&grid, vec![there]);
+                    assert_eq!(crew.dist_at(here), open, "{msg}: the crew");
+                    assert_eq!(crew.dist, heap_paths(&grid, &[there], Walker::Crew), "{msg}");
+                    // The guards' go round, or nowhere.
+                    let guards = FlowField::toward_as(&grid, vec![there], Walker::Guard);
+                    assert_eq!(guards.dist, heap_paths(&grid, &[there], Walker::Guard), "{msg}");
+                    let barred = guards.dist_at(here);
+                    assert!(barred > open, "{msg}: {barred} through a raised blockade, {open} without");
+                    let from = grid.tile_center(here.0, here.1);
+                    if barred == u16::MAX {
+                        sealed += 1;
+                        assert!(guards.step(&grid, from).is_none(), "{msg}: nowhere to go");
+                    } else {
+                        detours += 1;
+                        let step = guards.step(&grid, from).expect("a way round");
+                        let next = grid.tile_of(from + step * TILE).unwrap();
+                        assert!(!spot.tiles.contains(&next), "{msg}: stepped into it");
+                    }
+                    assert!(crew.step(&grid, from).is_some());
+                }
+            }
+        }
+        assert!(detours > 0 && sealed > 0, "{detours} detours, {sealed} sealed");
     }
 }

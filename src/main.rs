@@ -33,6 +33,7 @@ mod room;
 mod settings;
 mod skills;
 mod stats;
+mod trust;
 mod vault;
 
 use bevy::prelude::*;
@@ -173,7 +174,7 @@ impl Plugin for GamePlugins {
             drops::DropsPlugin,
             class::ClassPlugin,
             crew::CrewPlugin,
-            (vault::VaultPlugin, challenge::ChallengePlugin, breach::BreachPlugin, boss::BossPlugin, stats::StatsPlugin, kiosk::KioskPlugin),
+            (vault::VaultPlugin, challenge::ChallengePlugin, breach::BreachPlugin, boss::BossPlugin, stats::StatsPlugin, kiosk::KioskPlugin, trust::TrustPlugin),
         ));
     }
 }
@@ -209,6 +210,7 @@ impl Plugin for ViewPlugins {
                 arc_view::ArcViewPlugin,
                 bubble_view::BubbleViewPlugin,
                 kiosk_view::KioskViewPlugin,
+                trust::TrustFilesPlugin,
             ),
         ));
     }

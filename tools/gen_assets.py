@@ -486,6 +486,28 @@ GUNS = {
         ],
         {**GUN_METAL, "A": rgb(110, 255, 90), "w": rgb(225, 255, 210)},
     ),
+    # A heavy launcher round an anti-matter container's window, its violet
+    # core glowing through, hazard-banded, with a violet muzzle.
+    "annihilator": (
+        [
+            "..kkkkkkkk......",
+            ".kSYyYyYySkkkkk.",
+            "kkkkkkkkkkSSSSPk",
+            "kSkpPQQPpkssssPk",
+            "kSkpPQQPpkSSSSPk",
+            "kSkkkkkkkkkkkkk.",
+            "kSk.kggk.kYyk...",
+            "kkk.kkkk.kkkk...",
+        ],
+        {
+            **GUN_METAL,
+            "Y": rgb(255, 176, 50),
+            "y": rgb(40, 34, 30),
+            "p": rgb(120, 40, 170),
+            "P": rgb(200, 80, 255),
+            "Q": rgb(255, 190, 255),
+        },
+    ),
 }
 
 
@@ -674,6 +696,31 @@ def energy_bolt(w: int, h: int, glow: Color) -> Pixels:
     return px
 
 
+# An Annihilator round, 11x11: a white-hot mote in a violet shell, with four
+# curled arms so it reads as turning when the game spins it.
+ANTIMATTER_ORB = (
+    [
+        "........p..",
+        "......PPp..",
+        "pp..PPPP...",
+        ".PPPQQQP...",
+        ".PPQQWQQP..",
+        "..PQWWWQP..",
+        "..PQQWQQPP.",
+        "...PQQQPPP.",
+        "...PPPP..pp",
+        "..pPP......",
+        "..p........",
+    ],
+    {
+        "W": WHITE,
+        "Q": rgb(255, 190, 255),
+        "P": rgb(200, 80, 255),
+        "p": rgb(120, 40, 170),
+    },
+)
+
+
 PROJECTILES = {
     "bolt_cyan": energy_bolt(7, 3, rgb(70, 215, 255)),
     "pellet_orange": energy_bolt(3, 3, rgb(255, 150, 50)),
@@ -682,6 +729,7 @@ PROJECTILES = {
     "enemy_bolt": energy_bolt(5, 3, rgb(255, 70, 60)),
     "enemy_orb": energy_bolt(4, 4, rgb(255, 130, 40)),
     "nova_orb": energy_bolt(9, 9, rgb(110, 255, 90)),
+    "antimatter_orb": from_ascii("antimatter_orb", *ANTIMATTER_ORB, width=11, height=11),
     "grenade": [
         [(0, 0, 0, 0), OUTLINE, OUTLINE, OUTLINE, (0, 0, 0, 0)],
         [OUTLINE, rgb(120, 150, 60), rgb(150, 190, 70), rgb(120, 150, 60), OUTLINE],
@@ -996,6 +1044,37 @@ DROPS = {
             "G": rgb(110, 255, 90),
             "g": rgb(55, 165, 60),
             "w": rgb(225, 255, 210),
+        },
+    ),
+    # Annihilator: a pocket anti-matter cell, a container in small, its
+    # violet core showing through the glass between hazard bands.
+    "ammo_annihilator": (
+        [
+            "................",
+            "................",
+            "................",
+            "................",
+            "......kkkk......",
+            ".....kHCCck.....",
+            "....kkkkkkkk....",
+            "....kYyYyYyk....",
+            "....kHVpPVck....",
+            "....kHpPQpck....",
+            "....kHpQPpck....",
+            "....kHVpPVck....",
+            "....kYyYyYyk....",
+            "....kkkkkkkk....",
+        ],
+        {
+            "H": rgb(150, 160, 186),
+            "C": rgb(96, 104, 128),
+            "c": rgb(58, 64, 82),
+            "Y": rgb(255, 176, 50),
+            "y": rgb(40, 34, 30),
+            "V": rgb(34, 14, 52),
+            "p": rgb(120, 40, 170),
+            "P": rgb(200, 80, 255),
+            "Q": rgb(255, 190, 255),
         },
     ),
 }
@@ -3489,6 +3568,72 @@ TANK_SPENT = (
 )
 
 
+# 10x12 emitter post, one on the wall at each end of a blockade's doorway:
+# a steel housing facing the camera, a hazard band, and the lens it throws
+# the field from. Square to the camera, so it reads the same whichever way
+# its doorway runs. The lens is left dark: the game lays its light over it.
+BLOCKADE_POST = (
+    [
+        ".kkkkkkkk.",
+        "kHHHHHHHck",
+        "kkkkkkkkkk",
+        "khkkkkkksk",
+        "khkLLLLksk",
+        "khkLWWLksk",
+        "khkLWWLksk",
+        "khkLLLLksk",
+        "khkkkkkksk",
+        "khyYyYyYsk",
+        "kssssssssk",
+        ".kkkkkkkk.",
+    ],
+    {
+        "H": rgb(150, 160, 186),
+        "c": rgb(58, 64, 82),
+        "h": rgb(112, 122, 148),
+        "s": rgb(44, 49, 66),
+        "Y": AMBER,
+        "y": rgb(40, 34, 30),
+        "L": rgb(52, 38, 18),
+        "W": rgb(84, 62, 28),
+    },
+)
+# Just the lens, white, so the game can tint it: dim while the blockade is
+# down, lit while it's up.
+BLOCKADE_LENS = {
+    "L": rgb(255, 255, 255, 170),
+    "W": WHITE,
+}
+
+
+def blockade_field(length=32, depth=10):
+    """The field a raised blockade throws across its two-tile doorway, lens to
+    lens: a hot core line down the middle, ribs of light across it every few
+    pixels, crackle, and a glow fading out to either side. White, so the game
+    tints it and makes it pulse; the crackle is uneven, so flipping it reads
+    as a shimmer."""
+    px = canvas(length, depth)
+    mid = (depth - 1) / 2
+    for y in range(depth):
+        off = abs(y - mid) / mid
+        glow = 200 * (1.0 - off) ** 1.5
+        for x in range(length):
+            a = glow
+            if off < 0.25:
+                a = 255
+            elif x % 4 == 1:
+                a += 120 * (1.0 - off)
+            a += 50 * (noise(x, y, 41) - 0.5) * (1.0 - off)
+            a = int(max(0, min(255, a)))
+            if a > 8:
+                px[y][x] = (255, 255, 255, a)
+    return px
+
+
+def transpose(px):
+    return [list(col) for col in zip(*px)]
+
+
 def vending_screen():
     """The vending machine's lit glass, white with faint scanlines and darker
     edges, tinted in game by the perk in stock."""
@@ -3653,6 +3798,15 @@ def main():
     write_png(ROOT / "kiosk" / "tank_spent.png", tank_spent)
     tank_glow = radial(24, WHITE, 200, power=2.0)
     write_png(ROOT / "kiosk" / "tank_glow.png", tank_glow)
+    post = from_ascii("blockade_post", *BLOCKADE_POST, width=10, height=12)
+    write_png(ROOT / "kiosk" / "blockade_post.png", post)
+    lens_rows = ["".join(c if c in "LW" else "." for c in r) for r in BLOCKADE_POST[0]]
+    post_lens = from_ascii("blockade_lens", lens_rows, BLOCKADE_LENS, width=10, height=12)
+    write_png(ROOT / "kiosk" / "blockade_lens.png", post_lens)
+    field = blockade_field()
+    write_png(ROOT / "kiosk" / "blockade_field.png", field)
+    field_v = transpose(field)
+    write_png(ROOT / "kiosk" / "blockade_field_v.png", field_v)
     blast = annihilation()
     write_png(ROOT / "fx" / "annihilation.png", blast)
 
@@ -3675,7 +3829,7 @@ def main():
     write_png(PREVIEW / "prism.png", contact_sheet([prism, prism_open, prism_core, aegis, shard], scale=4))
     write_png(PREVIEW / "perks.png", contact_sheet(list(perks.values()) + list(drops.values())))
     write_png(PREVIEW / "guns.png", contact_sheet(list(guns.values())))
-    write_png(PREVIEW / "kiosk.png", contact_sheet([vending, vending_glass, tank, tank_core, tank_spent, tank_glow]))
+    write_png(PREVIEW / "kiosk.png", contact_sheet([vending, vending_glass, tank, tank_core, tank_spent, tank_glow, post, post_lens, field, field_v]))
     write_png(PREVIEW / "annihilation.png", contact_sheet([blast], scale=2))
     write_png(
         PREVIEW / "fx.png",

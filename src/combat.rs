@@ -3,6 +3,7 @@ use bevy::prelude::*;
 use bevy_replicon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::kiosk::{AntimatterTank, TANK_HIT, TankState};
 use crate::abilities::{RICOCHET_DAMAGE, RICOCHET_REACH, RICOCHET_TARGETS};
 use crate::class::{Boons, RIOT_COLOR, RIOT_POINTS, RIOT_THICKNESS, RiotShield};
 use crate::guns::GunKind;
@@ -19,11 +20,12 @@ impl Plugin for CombatPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Noise>()
             .add_message::<CrewHit>()
+            .add_message::<AntimatterBurst>()
             .add_message::<SentryHit>()
             .add_systems(OnEnter(GameState::Playing), reset_noise)
             .add_systems(
                 Update,
-                (tick_health, move_projectiles, move_grenades, move_novas)
+                (tick_health, move_projectiles, move_grenades, move_novas, move_antimatter)
                     .run_if(in_state(GameState::Playing))
                     .run_if(authority),
             );
@@ -301,6 +303,8 @@ pub enum ProjectileLook {
     EnemyOrb,
     Grenade,
     NovaOrb,
+    /// An Annihilator's anti-matter round.
+    AntimatterOrb,
 }
 
 impl ProjectileLook {
@@ -314,6 +318,7 @@ impl ProjectileLook {
             Self::EnemyOrb => "sprites/fx/enemy_orb.png",
             Self::Grenade => "sprites/fx/grenade.png",
             Self::NovaOrb => "sprites/fx/nova_orb.png",
+            Self::AntimatterOrb => "sprites/fx/antimatter_orb.png",
         }
     }
 }
@@ -385,6 +390,47 @@ pub struct NovaOrb {
     pub color: Color,
 }
 
+/// Host-side Annihilator round: a mote of anti-matter drifting straight on
+/// that annihilates on the first wall, guard or riot shield it meets, or at
+/// the end of its range: an anti-matter container's blast, smaller, hurting
+/// only the other side.
+#[derive(Component)]
+pub struct AntimatterShot {
+    /// Whose side fired it: its blast hurts the other.
+    pub team: Team,
+    /// `Player::owner` of the pirate who fired it.
+    pub owner: Option<u64>,
+    pub velocity: Vec2,
+    pub remaining: f32,
+    /// Damage at the centre of the blast, halving toward the edge.
+    pub damage: f32,
+    pub radius: f32,
+    pub knockback: f32,
+    pub color: Color,
+}
+
+/// An Annihilator round went off: for the anti-matter containers its blast
+/// sets off (see `kiosk`).
+#[derive(Message, Clone, Copy, Debug)]
+pub struct AntimatterBurst {
+    pub center: Vec2,
+    pub radius: f32,
+    /// `Player::owner` of the pirate who fired it; `None` once a mirror threw
+    /// it back.
+    pub owner: Option<u64>,
+}
+
+/// Fires an anti-matter round from `pos`.
+pub fn spawn_antimatter(commands: &mut Commands, shot: AntimatterShot, pos: Vec2) {
+    commands.spawn((
+        Level,
+        Replicated,
+        shot,
+        ProjectileLook::AntimatterOrb,
+        Transform::from_translation(pos.extend(15.0)),
+    ));
+}
+
 /// Seconds between a nova orb's arcs, and how many guards each lashes.
 const NOVA_ARC_GAP: f32 = 0.2;
 const NOVA_ARC_TARGETS: usize = 2;
@@ -414,6 +460,7 @@ fn dress_projectile(add: On<Add<ProjectileLook>>, mut commands: Commands, assets
     let spin = match look {
         ProjectileLook::Grenade => Some(12.0),
         ProjectileLook::NovaOrb => Some(6.0),
+        ProjectileLook::AntimatterOrb => Some(-9.0),
         _ => None,
     };
     let mut entity = commands.entity(add.entity);
@@ -430,6 +477,9 @@ fn spin_sprites(time: Res<Time>, mut sprites: Query<(&Spin, &mut Transform)>) {
         transform.rotate_z(spin.0 * time.delta_secs());
     }
 }
+
+/// The blast radius `sprites/fx/annihilation.png` is drawn at, 1:1.
+const ANNIHILATION_DRAWN: f32 = 88.0;
 
 /// A cosmetic effect the host broadcasts so every machine draws it locally.
 #[derive(Event, Serialize, Deserialize, Clone, Debug)]
@@ -455,8 +505,9 @@ pub enum FxKind {
     Zap(Vec2),
     /// A grenade going off.
     Explosion,
-    /// An anti-matter container going off: a far bigger blast.
-    Annihilation,
+    /// Anti-matter going off, its blast this radius: a container's, or an
+    /// Annihilator round's.
+    Annihilation(f32),
     /// Floating "-N cr" after spending some of the haul.
     Spend(u32),
 }
@@ -568,22 +619,25 @@ fn spawn_fx(fx: On<Fx>, mut commands: Commands, assets: Res<AssetServer>, mut rn
             }
             shake.add(0.25);
         }
-        FxKind::Annihilation => {
+        FxKind::Annihilation(radius) => {
+            // The sprite is drawn for a container's blast; smaller ones shrink
+            // it, and throw fewer sparks and shake less.
+            let size = (radius / ANNIHILATION_DRAWN).clamp(0.2, 2.0);
             commands.spawn((
                 Level,
-                Fade { age: 0.0, life: 0.55 },
+                Fade { age: 0.0, life: 0.35 + 0.2 * size.min(1.0) },
                 Sprite {
                     image: assets.load("sprites/fx/annihilation.png"),
                     color: fx.color,
                     ..default()
                 },
-                Transform::from_translation(fx.pos.extend(16.6)),
+                Transform::from_translation(fx.pos.extend(16.6)).with_scale(Vec3::splat(size)),
             ));
-            for _ in 0..28 {
-                let offset = Vec2::from_angle(rng.unit() * std::f32::consts::TAU) * (6.0 + rng.unit() * 70.0);
+            for _ in 0..(28.0 * size).round().max(6.0) as u32 {
+                let offset = Vec2::from_angle(rng.unit() * std::f32::consts::TAU) * (6.0 + rng.unit() * 70.0) * size;
                 spark(&mut commands, fx.pos + offset, 0.25 + rng.unit() * 0.45);
             }
-            shake.add(0.8);
+            shake.add(0.8 * size.min(1.0));
         }
         FxKind::Popup(_) | FxKind::Perk(_) | FxKind::Ammo(..) | FxKind::Spend(_) => {
             let text = match fx.kind {
@@ -1149,6 +1203,79 @@ fn move_novas(
     }
 }
 
+/// Drifts each anti-matter round on, annihilating it on the first wall, riot
+/// shield or living one of the other side it touches, or at the end of its
+/// range. A mirror sends it back at whoever fired it, like a nova orb.
+#[allow(clippy::type_complexity)]
+fn move_antimatter(
+    mut commands: Commands,
+    time: Res<Time>,
+    grid: Res<RoomGrid>,
+    mut noise: ResMut<Noise>,
+    mut shots: Query<(Entity, &mut AntimatterShot, &mut Transform)>,
+    mut targets: Query<Blastable, Without<AntimatterShot>>,
+    riot_shields: Query<(&RiotShield, &Transform), (Without<AntimatterShot>, Without<Hurtbox>)>,
+    tanks: Query<(&AntimatterTank, &Transform), Without<AntimatterShot>>,
+    mut crew_hits: MessageWriter<CrewHit>,
+    mut bursts: MessageWriter<AntimatterBurst>,
+) {
+    const MAX_STEP: f32 = 3.0;
+    let dt = time.delta_secs();
+    let shields = shield_outlines(&riot_shields);
+    // Containers still full of anti-matter: a round bursts on them.
+    let full: Vec<Vec2> = tanks
+        .iter()
+        .filter(|(tank, _)| tank.state != TankState::Spent)
+        .map(|(_, t)| t.translation.truncate())
+        .collect();
+    'shots: for (entity, mut shot, mut transform) in &mut shots {
+        let side = shot.team;
+        let travel = shot.velocity * dt;
+        let steps = (travel.length() / MAX_STEP).ceil().max(1.0);
+        for _ in 0..steps as u32 {
+            transform.translation += (travel / steps).extend(0.0);
+            let pos = transform.translation.truncate();
+            let touched = targets
+                .iter()
+                .find(|(team, hurtbox, t, health, ..)| {
+                    **team != side && !health.is_dead() && t.translation.truncate().distance(pos) <= hurtbox.0 + 3.0
+                })
+                .map(|(team, .., reflector)| (*team, reflector.filter(|r| r.active).map(|r| r.color)));
+            // A mirror sends it back at the nearest of whoever fired it, as its own.
+            if let Some((mirror, Some(color))) = touched {
+                let crew = targets
+                    .iter()
+                    .filter(|(team, _, t, health, ..)| **team == side && !health.is_dead() && grid.line_of_sight(pos, t.translation.truncate()))
+                    .map(|(_, _, t, ..)| t.translation.truncate());
+                let back = -shot.velocity.normalize_or(Vec2::X);
+                let dir = nearest(pos, crew).map_or(back, |at| (at - pos).normalize_or(back));
+                shot.velocity = dir * shot.velocity.length();
+                shot.team = mirror;
+                shot.owner = None;
+                shot.remaining = REFLECT_RANGE;
+                shot.damage *= REFLECT_DAMAGE;
+                shot.knockback *= REFLECT_DAMAGE;
+                shot.color = color;
+                fx(&mut commands, FxKind::Spark, pos, 0.0, color);
+                continue 'shots;
+            }
+            shot.remaining -= travel.length() / steps;
+            let on_tank = full.iter().any(|at| at.distance(pos) <= TANK_HIT);
+            if grid.is_solid_at(pos) || hits_shield(&shields, pos) || touched.is_some() || on_tank || shot.remaining <= 0.0 {
+                // Annihilates just short of a wall, not inside it: where it
+                // last was in the clear.
+                let center = pos - travel / steps;
+                blast(&mut targets, &shields, center, shot.damage, shot.radius, shot.knockback, side, shot.owner, &mut crew_hits);
+                noise.0.push(center);
+                fx(&mut commands, FxKind::Annihilation(shot.radius), center, 0.0, shot.color);
+                bursts.write(AntimatterBurst { center, radius: shot.radius, owner: shot.owner });
+                commands.entity(entity).despawn();
+                continue 'shots;
+            }
+        }
+    }
+}
+
 fn fade_fx(mut commands: Commands, time: Res<Time>, mut fx: Query<(Entity, &mut Fade, &mut Sprite)>) {
     for (entity, mut fade, mut sprite) in &mut fx {
         fade.age += time.delta_secs();
@@ -1294,6 +1421,145 @@ mod tests {
         let mut dead = Health::new(100.0, 0.0);
         dead.current = 0.0;
         assert!(!dead.give_bubble(25.0, 2.0), "the dead get none");
+    }
+
+    /// The anti-matter bursts seen, by where and how wide, and the hits
+    /// credited to each pirate.
+    #[derive(Resource, Default)]
+    struct Seen {
+        bursts: Vec<(Vec2, f32)>,
+        hits: Vec<(u64, f32)>,
+    }
+
+    /// A solo heist with the deck cleared of guards, and where its pirate stands.
+    fn antimatter_deck() -> (App, Vec2) {
+        use crate::enemies::Enemy;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, StatesPlugin))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(1.0 / 60.0)))
+            .add_plugins(GamePlugins)
+            .insert_resource(NextSeed(7))
+            .insert_resource(Rng::new(7))
+            .init_resource::<Seen>()
+            .add_observer(|fx: On<Fx>, mut seen: ResMut<Seen>| {
+                if let FxKind::Annihilation(radius) = fx.kind {
+                    seen.bursts.push((fx.pos, radius));
+                }
+            })
+            .add_systems(Last, |mut hits: MessageReader<CrewHit>, mut seen: ResMut<Seen>| {
+                seen.hits.extend(hits.read().map(|h| (h.owner, h.dealt)));
+            });
+        app.finish();
+        app.world_mut().trigger(StartSession(NetMode::Solo));
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(*app.world().resource::<State<GameState>>().get(), GameState::Playing);
+        let world = app.world_mut();
+        let mut guards = world.query_filtered::<Entity, With<Enemy>>();
+        for guard in guards.iter(world).collect::<Vec<_>>() {
+            world.despawn(guard);
+        }
+        let at = world.query_filtered::<&Transform, With<Player>>().single(world).unwrap().translation.truncate();
+        app.update();
+        (app, at)
+    }
+
+    /// A tough guard frozen at `at`, to be hurt and hurt nothing back.
+    fn frozen_guard(app: &mut App, at: Vec2) -> Entity {
+        use crate::enemies::{Enemy, EnemyKind, spawn_enemy};
+        let guard = spawn_enemy(&mut app.world_mut().commands(), EnemyKind::Warden, at, false);
+        app.world_mut().flush();
+        app.world_mut().get_mut::<Enemy>(guard).unwrap().stun(1000.0);
+        let mut health = app.world_mut().get_mut::<Health>(guard).unwrap();
+        (health.current, health.max, health.shield, health.max_shield) = (100_000.0, 100_000.0, 0.0, 0.0);
+        guard
+    }
+
+    fn hurt(app: &App, entity: Entity) -> bool {
+        let health = app.world().get::<Health>(entity).unwrap();
+        health.current + health.shield < health.max + health.max_shield
+    }
+
+    fn antimatter(dir: Vec2) -> AntimatterShot {
+        AntimatterShot {
+            team: Team::Player,
+            owner: Some(crate::net::HOST_ID),
+            velocity: dir * 150.0,
+            remaining: 240.0,
+            damage: 170.0,
+            radius: 48.0,
+            knockback: 320.0,
+            color: Color::WHITE,
+        }
+    }
+
+    /// Runs until no anti-matter round is left, a few seconds at most, and a
+    /// frame more for its burst's effect to arrive.
+    fn until_spent(app: &mut App) {
+        for _ in 0..240 {
+            app.update();
+            if app.world_mut().query::<&AntimatterShot>().iter(app.world()).next().is_none() {
+                app.update();
+                return;
+            }
+        }
+        panic!("the round never burst");
+    }
+
+    #[test]
+    fn antimatter_bursts_on_a_guard_and_hurts_only_the_other_side() {
+        let (mut app, at) = antimatter_deck();
+        let grid = app.world().resource::<RoomGrid>();
+        let dir = [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y]
+            .into_iter()
+            .find(|d| grid.line_of_sight(at, at + *d * 60.0))
+            .expect("open floor around the pirate");
+        let target = frozen_guard(&mut app, at + dir * 40.0);
+        let beside = frozen_guard(&mut app, at + dir * 40.0 + dir.perp() * 24.0);
+        let behind = frozen_guard(&mut app, at - dir * 120.0);
+        let pirate = app.world_mut().query_filtered::<Entity, With<Player>>().single(app.world()).unwrap();
+        let before = app.world().get::<Health>(pirate).unwrap().clone();
+
+        spawn_antimatter(&mut app.world_mut().commands(), antimatter(dir), at);
+        until_spent(&mut app);
+
+        let seen = app.world().resource::<Seen>();
+        assert_eq!(seen.bursts.len(), 1, "one burst");
+        let (center, radius) = seen.bursts[0];
+        assert_eq!(radius, 48.0, "drawn as wide as it reaches");
+        assert!(center.distance(at) < 40.0, "burst on touching the guard, not past it: {center} from {at}");
+        assert!(hurt(&app, target) && hurt(&app, beside), "both guards in the blast are hurt");
+        assert!(!hurt(&app, behind), "a guard out of reach isn't");
+        assert!(seen.hits.len() >= 2 && seen.hits.iter().all(|(owner, _)| *owner == crate::net::HOST_ID), "{:?}", seen.hits);
+        let after = app.world().get::<Health>(pirate).unwrap();
+        assert_eq!((after.current, after.shield), (before.current, before.shield), "the crew is unhurt");
+    }
+
+    #[test]
+    fn antimatter_bursts_short_of_a_wall() {
+        let (mut app, at) = antimatter_deck();
+        let grid = app.world().resource::<RoomGrid>();
+        // The first wall straight out from the pirate, near enough to reach.
+        let (dir, wall) = [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y]
+            .into_iter()
+            .filter_map(|d| (1..200).map(|i| i as f32).find(|&i| grid.is_solid_at(at + d * i)).map(|i| (d, i)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("a wall somewhere");
+        assert!(wall < 200.0);
+        let past = frozen_guard(&mut app, at + dir * (wall + 48.0 + 40.0));
+
+        spawn_antimatter(&mut app.world_mut().commands(), antimatter(dir), at);
+        until_spent(&mut app);
+
+        let grid = app.world().resource::<RoomGrid>();
+        let seen = app.world().resource::<Seen>();
+        assert_eq!(seen.bursts.len(), 1);
+        let center = seen.bursts[0].0;
+        assert!(!grid.is_solid_at(center), "not inside the wall");
+        assert!(center.distance(at) <= wall, "short of it: {} past {wall}", center.distance(at));
+        assert!(center.distance(at) > wall - 5.0, "at it, not before: {} of {wall}", center.distance(at));
+        assert!(!hurt(&app, past), "nothing past the wall is touched");
     }
 
     #[test]

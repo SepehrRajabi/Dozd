@@ -53,6 +53,8 @@ pub enum Active {
     Hack,
     /// Hacker: freezes every guard on the deck for a few seconds.
     Blackout,
+    /// Hacker: raises the blockade nearest the crosshair, without paying for it.
+    Override,
     /// Doctor: wards the crew nearby against all harm.
     Ward,
     /// Doctor: plants a mine that blasts guards nearby and heals the crew.
@@ -115,13 +117,14 @@ impl Passive {
 }
 
 impl Active {
-    pub const ALL: [Active; 8] = [
+    pub const ALL: [Active; 9] = [
         Self::SpareGun,
         Self::Laser,
         Self::Sentry,
         Self::RiotShield,
         Self::Hack,
         Self::Blackout,
+        Self::Override,
         Self::Ward,
         Self::LeechMine,
     ];
@@ -136,7 +139,7 @@ impl Active {
             Self::SpareGun | Self::Laser => PirateClass::Gunner,
             Self::Sentry => PirateClass::Engineer,
             Self::RiotShield => PirateClass::Bulwark,
-            Self::Hack | Self::Blackout => PirateClass::Hacker,
+            Self::Hack | Self::Blackout | Self::Override => PirateClass::Hacker,
             Self::Ward | Self::LeechMine => PirateClass::Doctor,
         }
     }
@@ -149,6 +152,7 @@ impl Active {
             Self::RiotShield => "RIOT SHIELD",
             Self::Hack => "HACK",
             Self::Blackout => "BLACKOUT",
+            Self::Override => "OVERRIDE",
             Self::Ward => "WARD",
             Self::LeechMine => "LEECH MINE",
         }
@@ -163,6 +167,7 @@ impl Active {
             Self::RiotShield => "Q: raise a bulletproof shield",
             Self::Hack => "Q: turn guards near the aim",
             Self::Blackout => "Q: freeze every guard on deck",
+            Self::Override => "Q: raise the blockade aimed at",
             Self::Ward => "Q: shield the crew from harm",
             Self::LeechMine => "Q: a mine that heals the crew",
         }

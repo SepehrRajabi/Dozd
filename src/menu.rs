@@ -19,17 +19,18 @@ use crate::crew::Roster;
 use crate::enemies::EnemyKind;
 use crate::mission::MissionStatus;
 use crate::net::{
-    CODE_LEN, ChooseLoadout, Connection, DEFAULT_PORT, DropOut, EndSession, HOST_ID, JoinRun, LocalId, NetMode,
+    BuyGun, CODE_LEN, ChooseLoadout, Connection, DEFAULT_PORT, DropOut, EndSession, HOST_ID, JoinRun, LocalId, NetMode,
     Notice, StartSession, VERSION, local_ip, parse_code, parse_port, resolve, room_code, show_code, tailscale_ip,
 };
 use crate::loot::LootKind;
 use crate::perks::PerkKind;
 use crate::player::Player;
 use crate::settings::{Settings, read_config, write_config};
-use crate::skills::{BuyError, Part, Progress, Progression, SkillPath, Track};
+use crate::skills::{BuyError, Part, Progress, Progression, SkillPath, Track, carries};
 use crate::vault::Vault;
 use crate::hud::{self, HudSlot};
 use crate::room;
+use crate::trust::{self, AcceptedGuns, Identity, ServerKey, TRUSTED_FILE, TrustedServers, fingerprint, key_hex};
 use crate::{GameState, PIXEL_SCALE};
 
 const GOLD: Color = Color::srgb(1.0, 0.82, 0.35);
@@ -67,6 +68,7 @@ impl Plugin for MenuPlugin {
             .init_resource::<LoadoutTab>()
             .init_resource::<TreeFocus>()
             .init_resource::<SkillMessage>()
+            .init_resource::<PendingGuns>()
             .add_observer(run_menu_command)
             .add_observer(skill_actions)
             .add_observer(button_actions)
@@ -110,6 +112,7 @@ impl Plugin for MenuPlugin {
                     show_skill_message,
                     show_track_badge,
                     show_buy_key,
+                    show_gun_locks,
                 )
                     .chain()
                     .run_if(in_state(MenuScreen::Loadout).or_else(in_state(GameState::Lobby))),
@@ -131,7 +134,13 @@ impl Plugin for MenuPlugin {
             )
             .add_systems(
                 Update,
-                (update_lobby, send_lobby_loadout.run_if(resource_changed::<LocalLoadout>))
+                (
+                    update_lobby,
+                    update_server_key,
+                    equip_bought_guns,
+                    send_lobby_loadout.run_if(resource_changed::<LocalLoadout>),
+                )
+                    .chain()
                     .run_if(in_state(GameState::Lobby)),
             )
             .add_systems(
@@ -197,6 +206,8 @@ enum MenuCommand {
     Leave,
     /// Puts the room code on the clipboard, from the host screen or the lobby.
     CopyCode,
+    /// Puts the session's server key on the clipboard, in full, from the lobby.
+    CopyKey,
     /// A joiner waiting in the lobby drops into the crew's run.
     JoinRun,
 }
@@ -396,9 +407,10 @@ struct HostCode(String);
 #[derive(Component)]
 struct TailscaleNote;
 
-/// The text on a COPY button, which reads COPIED for a moment after a click.
+/// The text on a COPY button, which reads COPIED for a moment after a click
+/// on it, or on what it copies: the command that copies.
 #[derive(Component)]
-struct CopyLabel;
+struct CopyLabel(MenuCommand);
 
 /// This machine's addresses for the crew to join on, looked up afresh every
 /// `ADDRESS_REFRESH` seconds while they're on screen.
@@ -430,11 +442,14 @@ fn join_addresses(lan: Option<IpAddr>, tailscale: Option<IpAddr>, port: u16, or:
     }
 }
 
-/// When the last COPY happened, and whether the clipboard took it.
+/// When the last COPY happened, what it copied, and whether the clipboard
+/// took it.
 #[derive(Resource, Default)]
 struct CopyFeedback {
     timer: f32,
     failed: bool,
+    /// The command that copied: only its COPY button answers.
+    what: Option<MenuCommand>,
 }
 
 #[derive(Component)]
@@ -464,6 +479,19 @@ struct ClassNote(PirateClass);
 /// Shows which slot a gun card's gun sits in.
 #[derive(Component)]
 struct SlotBadge(GunKind);
+
+/// A gun card's picture, dimmed while the gun is locked.
+#[derive(Component)]
+struct GunArt(GunKind);
+
+/// A gun card's name, dimmed while the gun is locked.
+#[derive(Component)]
+struct GunName(GunKind);
+
+/// Under a gun card's role: what it costs to buy, shown only while the
+/// loadout shown can't carry it (see `show_gun_locks`).
+#[derive(Component)]
+struct GunPrice(GunKind);
 
 #[derive(Component)]
 struct SlotCount;
@@ -586,11 +614,17 @@ fn label(text: impl Into<String>, size: f32, color: Color) -> impl Bundle {
 /// A big room code to read out, which copies itself when clicked, and the
 /// small COPY button beside it doing the same.
 fn copyable_code(row: &mut ChildSpawnerCommands, code: impl Bundle) {
-    row.spawn((code, Button, Hovered::default(), MenuCommand::CopyCode));
+    copyable(row, code, MenuCommand::CopyCode);
+}
+
+/// Something to read out that `copy` puts on the clipboard when it's clicked,
+/// and the small COPY button beside it doing the same.
+fn copyable(row: &mut ChildSpawnerCommands, shown: impl Bundle, copy: MenuCommand) {
+    row.spawn((shown, Button, Hovered::default(), copy));
     row.spawn((
         Button,
         Hovered::default(),
-        MenuCommand::CopyCode,
+        copy,
         Node {
             padding: UiRect::axes(Val::Px(10.0), Val::Px(3.0)),
             border: UiRect::all(Val::Px(2.0)),
@@ -599,7 +633,7 @@ fn copyable_code(row: &mut ChildSpawnerCommands, code: impl Bundle) {
         },
         BackgroundColor(BUTTON),
         BorderColor::all(GOLD_FAINT),
-        children![(CopyLabel, label("COPY", 13.0, TEXT), TextLayout::no_wrap())],
+        children![(CopyLabel(copy), label("COPY", 13.0, TEXT), TextLayout::no_wrap())],
     ));
 }
 
@@ -1032,9 +1066,16 @@ fn class_cards(parent: &mut ChildSpawnerCommands, assets: &AssetServer, compact:
     });
 }
 
-/// How many guns are equipped, over a card for each gun.
+/// How many guns are equipped and the credits banked to buy guns with, over
+/// a card for each gun.
 fn gun_cards(parent: &mut ChildSpawnerCommands, assets: &AssetServer) {
-    parent.spawn((SlotCount, label("", 15.0, DIM)));
+    parent.spawn(Node { column_gap: Val::Px(28.0), align_items: AlignItems::Baseline, ..default() }).with_children(|line| {
+        line.spawn((SlotCount, label("", 15.0, DIM)));
+        line.spawn(Node { column_gap: Val::Px(8.0), align_items: AlignItems::Baseline, ..default() }).with_children(|bank| {
+            bank.spawn((label("BANKED", 13.0, DIM), TextLayout::no_wrap()));
+            bank.spawn((BankCredits, label("", 15.0, GOLD), TextLayout::no_wrap()));
+        });
+    });
     // Four guns to a line.
     parent.spawn(Node { max_width: Val::Px(1160.0), ..card_row(10.0) }).with_children(|guns| {
         for gun in GunKind::ALL {
@@ -1049,6 +1090,7 @@ fn gun_cards(parent: &mut ChildSpawnerCommands, assets: &AssetServer) {
             ))
             .with_children(|card| {
                 card.spawn((
+                    GunArt(gun),
                     ImageNode::new(assets.load(stats.sprite)),
                     Node {
                         width: Val::Px(64.0),
@@ -1062,8 +1104,9 @@ fn gun_cards(parent: &mut ChildSpawnerCommands, assets: &AssetServer) {
                     ..default()
                 })
                 .with_children(|info| {
-                    info.spawn(label(stats.name, 16.0, TEXT));
+                    info.spawn((GunName(gun), label(stats.name, 16.0, TEXT)));
                     info.spawn(label(stats.role, 12.0, DIM));
+                    info.spawn((GunPrice(gun), label("", 12.0, GOLD), TextLayout::no_wrap(), Node { display: Display::None, ..default() }));
                 });
                 card.spawn((
                     SlotBadge(gun),
@@ -1142,9 +1185,9 @@ struct SkillMessage {
     left: f32,
 }
 
-/// The banked credits, on the SKILLS tab.
+/// The banked credits, on the SKILLS tab and over the guns.
 #[derive(Component)]
-struct SkillCredits;
+struct BankCredits;
 
 /// What a tab opens, shown only while it's open.
 #[derive(Component)]
@@ -1279,7 +1322,7 @@ fn loadout_tabs(parent: &mut ChildSpawnerCommands) {
                 bar.spawn(tab(which)).with_children(|tab| {
                     tab.spawn(label(which.name(), 18.0, TEXT));
                     if which == LoadoutTab::Skills {
-                        tab.spawn((SkillCredits, label("", 14.0, GOLD), TextLayout::no_wrap()));
+                        tab.spawn((BankCredits, label("", 14.0, GOLD), TextLayout::no_wrap()));
                     }
                 });
             }
@@ -1375,14 +1418,14 @@ fn show_loadout_tab(
 
 /// Fills the SKILLS tab with the chosen class's tree, a panel to each path,
 /// afresh whenever the class, its active ability or the bank changes, and
-/// keeps the tab's banked credits up to date.
+/// keeps the banked credits on the tab and over the guns up to date.
 fn draw_skill_tree(
     mut commands: Commands,
     progression: Res<Progression>,
     mode: Res<NetMode>,
     loadout: Res<LocalLoadout>,
     tree: Single<(Entity, &mut SkillTree)>,
-    mut credits: Single<&mut Text, With<SkillCredits>>,
+    mut credits: Query<&mut Text, With<BankCredits>>,
 ) {
     let (entity, mut tree) = tree.into_inner();
     let (class, active) = (loadout.0.class, loadout.0.active);
@@ -1392,8 +1435,10 @@ fn draw_skill_tree(
     let progress = progression.get(Track::of(&mode));
     tree.0 = Some((class, active));
     let content = bank_credits(progress.credits);
-    if credits.0 != content {
-        credits.0 = content;
+    for mut credits in &mut credits {
+        if credits.0 != content {
+            credits.0 = content.clone();
+        }
     }
     commands.entity(entity).despawn_related::<Children>().with_children(|tree| {
         let paths: Vec<SkillPath> = SkillPath::of(class).collect();
@@ -1625,7 +1670,12 @@ fn ability_columns(parent: &mut ChildSpawnerCommands) {
             },
             BackgroundColor(BUTTON),
             BorderColor::all(GOLD_FAINT),
-            children![label(name, 22.0, color), label(details, 15.0, TEXT)],
+            // The name with what it does beside it, on one line, so a class
+            // with three actives still fits their cards and paths in the panel.
+            children![(
+                Node { column_gap: Val::Px(12.0), align_items: AlignItems::Baseline, ..default() },
+                children![label(name, 22.0, color), label(details, 15.0, TEXT)],
+            )],
         )
     };
     let column = |row: &mut ChildSpawnerCommands, heading: &str, note: &str, fill: &dyn Fn(&mut ChildSpawnerCommands)| {
@@ -1828,6 +1878,207 @@ fn loadout_keys(
             // Nothing picked yet: the first press only picks.
             None => focus.0 = Some(0),
         }
+    }
+}
+
+/// Where the guns with a price stand for the loadout shown: the progression
+/// its session plays with, and in multiplayer what the session's server
+/// accepts (see `skills::carries`).
+struct Guns<'a> {
+    track: Track,
+    progress: &'a Progress,
+    accepted: &'a AcceptedGuns,
+    /// The session's server's key: the host's own, or once its challenge has
+    /// arrived, the one it came with (see `shown_server_key`).
+    server: Option<trust::Key>,
+    /// This machine's key, whose receipts count; `None` counts every one.
+    me: Option<trust::Key>,
+}
+
+/// Where a multiplayer receipt this machine holds for a gun the session's
+/// server doesn't (yet) let it carry stands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeldReceipt {
+    /// The server hasn't checked it yet: its challenge hasn't arrived, or the
+    /// receipt is its own and its answer hasn't.
+    Checking,
+    /// From a server this one doesn't trust.
+    Elsewhere,
+}
+
+impl<'a> Guns<'a> {
+    fn new(
+        mode: &NetMode,
+        progression: &'a Progression,
+        accepted: Option<&'a AcceptedGuns>,
+        server: Option<&ServerKey>,
+        identity: Option<&Identity>,
+    ) -> Self {
+        static NONE: AcceptedGuns = AcceptedGuns(Vec::new());
+        let track = Track::of(mode);
+        Self {
+            track,
+            progress: progression.get(track),
+            accepted: accepted.unwrap_or(&NONE),
+            server: shown_server_key(mode, identity, server),
+            me: identity.map(Identity::public),
+        }
+    }
+
+    /// Whether the loadout may carry `gun`.
+    fn carries(&self, gun: GunKind) -> bool {
+        carries(self.track, self.progress, self.accepted, gun)
+    }
+
+    /// In multiplayer, a receipt held for `gun` that the session's server
+    /// hasn't let it be carried with.
+    fn held_receipt(&self, gun: GunKind) -> Option<HeldReceipt> {
+        if self.track != Track::Multiplayer || self.carries(gun) {
+            return None;
+        }
+        let mut receipts = self.progress.receipts().iter().filter(|r| r.gun == gun && self.me.is_none_or(|me| r.player == me));
+        let first = receipts.next()?;
+        let checking = |server: trust::Key| self.server.is_none_or(|s| s == server);
+        if checking(first.server) || receipts.any(|r| checking(r.server)) {
+            Some(HeldReceipt::Checking)
+        } else {
+            Some(HeldReceipt::Elsewhere)
+        }
+    }
+
+    /// What a gun card says it costs: nothing for a gun the loadout can carry,
+    /// else its price, and whether the bank covers it. In multiplayer, a gun
+    /// bought on a server this one doesn't trust says so, and one whose
+    /// receipt is still being checked can't be bought meanwhile.
+    fn lock(&self, gun: GunKind) -> Option<(String, bool)> {
+        let price = gun.price().filter(|_| !self.carries(gun))?;
+        let affordable = self.progress.credits >= price as u64;
+        Some(match self.held_receipt(gun) {
+            None => (format!("LOCKED - BUY {}", hud::credits(price)), affordable),
+            // Kept to the card's column: the word on a click says the rest.
+            Some(HeldReceipt::Elsewhere) => (format!("NOT TRUSTED - {}", hud::credits(price)), affordable),
+            Some(HeldReceipt::Checking) => ("CHECKING RECEIPT".into(), false),
+        })
+    }
+
+    /// What clicking `gun`, which the loadout can't carry, does in a
+    /// multiplayer session: whether to ask the session's server to sell it
+    /// (`BuyGun`), and the word to show. Only once the server has checked
+    /// this machine's purchases, while the multiplayer bank covers the price,
+    /// and not twice over while the server answers (`pending`).
+    fn ask_to_buy(&self, pending: &[GunKind], gun: GunKind) -> (bool, String, Color) {
+        let name = gun.stats().name;
+        let price = gun.price().unwrap_or_default();
+        if self.server.is_none() || self.held_receipt(gun) == Some(HeldReceipt::Checking) {
+            (false, "Waiting for the host to check your purchases...".into(), DIM)
+        } else if pending.contains(&gun) {
+            (false, format!("Buying the {name} from this server..."), GOLD)
+        } else if self.progress.credits < price as u64 {
+            (false, need_more(gun, (price as u64 - self.progress.credits) as u32), ERROR)
+        } else {
+            (true, format!("Buying the {name} from this server..."), GOLD)
+        }
+    }
+}
+
+/// Dims the gun cards the loadout shown can't carry and shows their price,
+/// in gold while the bank covers it; afresh when the bank, the session or
+/// what its server accepts changes, as solo and multiplayer each buy their own.
+fn show_gun_locks(
+    progression: Res<Progression>,
+    mode: Res<NetMode>,
+    (accepted, server, identity): (Option<Res<AcceptedGuns>>, Option<Res<ServerKey>>, Option<Res<Identity>>),
+    mut art: Query<(&GunArt, &mut ImageNode)>,
+    mut names: Query<(&GunName, &mut TextColor), Without<GunPrice>>,
+    mut prices: Query<(&GunPrice, &mut Text, &mut TextColor, &mut Node), Without<GunName>>,
+    added: Query<(), Added<GunPrice>>,
+) {
+    let session_changed = accepted.as_ref().is_some_and(|a| a.is_changed()) || server.as_ref().is_some_and(|s| s.is_changed());
+    if !progression.is_changed() && !mode.is_changed() && !session_changed && added.is_empty() {
+        return;
+    }
+    let guns = Guns::new(&mode, &progression, accepted.as_deref(), server.as_deref(), identity.as_deref());
+    for (art, mut image) in &mut art {
+        let alpha = if guns.carries(art.0) { 1.0 } else { 0.35 };
+        if image.color.alpha() != alpha {
+            image.color = Color::WHITE.with_alpha(alpha);
+        }
+    }
+    for (name, mut color) in &mut names {
+        color.set_if_neq(TextColor(if guns.carries(name.0) { TEXT } else { DIM }));
+    }
+    for (price, mut text, mut color, mut node) in &mut prices {
+        let lock = guns.lock(price.0);
+        let display = if lock.is_some() { Display::Flex } else { Display::None };
+        if node.display != display {
+            node.display = display;
+        }
+        let (content, affordable) = lock.unwrap_or_default();
+        if text.0 != content {
+            text.0 = content;
+        }
+        color.set_if_neq(TextColor(if affordable { GOLD } else { DIM }));
+    }
+}
+
+/// The word on a gun the bank is `short` credits short of.
+fn need_more(gun: GunKind, short: u32) -> String {
+    format!("Need {} more to buy the {}", hud::credits(short), gun.stats().name)
+}
+
+/// Buys `gun` for good, as `buy_gun` on the progression shown went, and
+/// equips it if there's a free slot: the word to show on it.
+fn gun_bought(bought: Result<(), BuyError>, loadout: &mut Loadout, gun: GunKind) -> (String, Color) {
+    let name = gun.stats().name;
+    match bought {
+        Ok(()) if loadout.guns.contains(&gun) || loadout.toggle(gun) => (format!("{name} bought and equipped"), GOLD),
+        Ok(()) => (format!("{name} bought. All {} slots are full: drop a gun to carry it", loadout.slots()), GOLD),
+        Err(BuyError::Short(short)) => (need_more(gun, short), ERROR),
+        Err(BuyError::Maxed) => (format!("The {name} is already yours"), DIM),
+    }
+}
+
+/// Guns this machine asked the session's server to sell it, waiting on the
+/// answer: each is equipped once the server lets it be carried.
+#[derive(Resource, Default)]
+struct PendingGuns(Vec<GunKind>);
+
+/// Takes the guns in `pending` that `accepted` now lets the loadout carry,
+/// equipping each if there's a free slot: the word on the last.
+fn take_bought(pending: &mut Vec<GunKind>, accepted: &AcceptedGuns, loadout: &mut Loadout) -> Option<(String, Color)> {
+    let mut word = None;
+    for gun in pending.extract_if(.., |gun| accepted.0.contains(gun)) {
+        let name = gun.stats().name;
+        word = Some(if loadout.guns.contains(&gun) || loadout.toggle(gun) {
+            (format!("{name} bought on this server and equipped"), GOLD)
+        } else {
+            (format!("{name} bought on this server. All {} slots are full: drop a gun to carry it", loadout.slots()), GOLD)
+        });
+    }
+    word
+}
+
+/// Equips a gun bought in the lobby once the session's server's receipt for
+/// it has come back and it may be carried, and says so.
+fn equip_bought_guns(
+    accepted: Option<Res<AcceptedGuns>>,
+    mut pending: ResMut<PendingGuns>,
+    mut loadout: ResMut<LocalLoadout>,
+    mut message: ResMut<SkillMessage>,
+    mut notice: ResMut<Notice>,
+) {
+    let Some(accepted) = accepted.filter(|a| a.is_changed()) else { return };
+    if pending.0.is_empty() {
+        return;
+    }
+    let mut equipped = loadout.0.clone();
+    let Some((text, color)) = take_bought(&mut pending.0, &accepted, &mut equipped) else { return };
+    *message = SkillMessage { text, color, left: SKILL_MESSAGE_TIME };
+    // Whatever was said about guns this server wouldn't take is settled now.
+    notice.0 = None;
+    if equipped != loadout.0 {
+        loadout.0 = equipped;
+        loadout.0.save();
     }
 }
 
@@ -2172,6 +2423,7 @@ fn run_menu_command(
     mut next_state: ResMut<NextState<GameState>>,
     mut loadout: ResMut<LocalLoadout>,
     (clipboard, mut copied, status): (Option<ResMut<Clipboard>>, ResMut<CopyFeedback>, Option<Single<&MissionStatus>>),
+    (identity, server): (Option<Res<Identity>>, Option<Res<ServerKey>>),
 ) {
     let joining = matches!(*mode, NetMode::Join { .. });
     let field = |kind: FieldKind| fields.iter().find(|f| f.kind == kind).map(|f| f.value.clone()).unwrap_or_default();
@@ -2262,23 +2514,20 @@ fn run_menu_command(
                 (None, NetMode::Host { code, .. } | NetMode::Join { code, .. }) => code.clone(),
                 (None, NetMode::Solo) => return,
             };
-            let text = show_code(&code);
-            let done = clipboard.ok_or_else(|| "no clipboard".to_string()).and_then(|mut clipboard| {
-                clipboard.set_text(text.as_str()).map_err(|e| e.to_string())?;
-                // Only what the clipboard really holds afterwards counts as
-                // copied: read it back.
-                match clipboard.fetch_text().poll_result() {
-                    Some(Ok(held)) if held == text => Ok(()),
-                    Some(Ok(_)) => Err("the clipboard held something else afterwards".to_string()),
-                    Some(Err(error)) => Err(format!("couldn't read it back: {error}")),
-                    // Still being read (only on the web): the write went through.
-                    None => Ok(()),
-                }
-            });
+            let done = copy_text(clipboard, &show_code(&code));
             if let Err(error) = &done {
                 warn!("Couldn't copy the room code: {error}");
             }
-            *copied = CopyFeedback { timer: COPIED_TIME, failed: done.is_err() };
+            *copied = CopyFeedback { timer: COPIED_TIME, failed: done.is_err(), what: Some(MenuCommand::CopyCode) };
+        }
+        MenuCommand::CopyKey => {
+            // Whole, as the trusted servers' file takes it: only ever a public key.
+            let Some(key) = shown_server_key(&mode, identity.as_deref(), server.as_deref()) else { return };
+            let done = copy_text(clipboard, &key_hex(&key));
+            if let Err(error) = &done {
+                warn!("Couldn't copy the server key: {error}");
+            }
+            *copied = CopyFeedback { timer: COPIED_TIME, failed: done.is_err(), what: Some(MenuCommand::CopyKey) };
         }
         MenuCommand::Back => {
             if joining {
@@ -2292,25 +2541,48 @@ fn run_menu_command(
     }
 }
 
+/// Puts `text` on the clipboard. Only what the clipboard really holds
+/// afterwards counts as copied: it's read back.
+fn copy_text(clipboard: Option<ResMut<Clipboard>>, text: &str) -> Result<(), String> {
+    let mut clipboard = clipboard.ok_or_else(|| "no clipboard".to_string())?;
+    clipboard.set_text(text).map_err(|e| e.to_string())?;
+    match clipboard.fetch_text().poll_result() {
+        Some(Ok(held)) if held == text => Ok(()),
+        Some(Ok(_)) => Err("the clipboard held something else afterwards".to_string()),
+        Some(Err(error)) => Err(format!("couldn't read it back: {error}")),
+        // Still being read (only on the web): the write went through.
+        None => Ok(()),
+    }
+}
+
 /// What to call the crewmate who took `class`, if anyone other than `me` did.
 fn taken_by(roster: &Roster, class: PirateClass, me: u64) -> Option<String> {
     let owner = roster.holder(class).filter(|owner| *owner != me)?;
     roster.label(roster.slot(owner)?)
 }
 
+/// Picks what a loadout card offers. A gun the loadout can't carry is bought
+/// instead, and only equipped once it can be: solo, out of the solo bank
+/// there and then; in multiplayer, from the session's server, which signs a
+/// receipt for it (see `equip_bought_guns`).
+#[allow(clippy::too_many_arguments)]
 fn choice_actions(
     activate: On<Activate>,
     choices: Query<&Choice>,
-    state: Res<State<GameState>>,
-    local: Res<LocalId>,
-    roster: Option<Single<&Roster>>,
+    (state, local, roster): (Res<State<GameState>>, Res<LocalId>, Option<Single<&Roster>>),
     mut loadout: ResMut<LocalLoadout>,
     mut notice: ResMut<Notice>,
+    (mode, mut progression, mut message): (Res<NetMode>, ResMut<Progression>, ResMut<SkillMessage>),
+    (accepted, server, identity): (Option<Res<AcceptedGuns>>, Option<Res<ServerKey>>, Option<Res<Identity>>),
+    (mut pending, mut buy): (ResMut<PendingGuns>, MessageWriter<BuyGun>),
 ) {
     // In the lobby, one of each class per crew.
     let taken = |class: PirateClass| {
         let roster = roster.as_deref().filter(|_| *state.get() == GameState::Lobby)?;
         taken_by(roster, class, local.0)
+    };
+    let carries_here = |gun: GunKind| {
+        Guns::new(&mode, &progression, accepted.as_deref(), server.as_deref(), identity.as_deref()).carries(gun)
     };
     if let Ok(choice) = choices.get(activate.entity) {
         let loadout = &mut loadout.0;
@@ -2331,6 +2603,27 @@ fn choice_actions(
                 loadout.set_active(active);
                 None
             }
+            Choice::Gun(gun) if Track::of(&mode) == Track::Multiplayer && !carries_here(gun) => {
+                let guns = Guns::new(&mode, &progression, accepted.as_deref(), server.as_deref(), identity.as_deref());
+                let (ask, text, color) = guns.ask_to_buy(&pending.0, gun);
+                if ask {
+                    buy.write(BuyGun(gun));
+                    pending.0.push(gun);
+                }
+                *message = SkillMessage { text, color, left: SKILL_MESSAGE_TIME };
+                // Nothing changes here until the server answers.
+                return;
+            }
+            Choice::Gun(gun) if !carries_here(gun) => {
+                // As with a skill rank, a failed buy mustn't set off a save.
+                let bought = progression.bypass_change_detection().get_mut(Track::of(&mode)).buy_gun(gun);
+                if bought.is_ok() {
+                    progression.set_changed();
+                }
+                let (text, color) = gun_bought(bought, loadout, gun);
+                *message = SkillMessage { text, color, left: SKILL_MESSAGE_TIME };
+                None
+            }
             Choice::Gun(gun) if loadout.guns == [gun] => Some("Take at least one gun".into()),
             Choice::Gun(gun) if !loadout.toggle(gun) => Some(format!(
                 "All {} slots are full. Click an equipped gun to drop it first.",
@@ -2343,12 +2636,13 @@ fn choice_actions(
 }
 
 /// Highlights the chosen class and equipped guns, and numbers the guns by slot.
-/// In the lobby, marks each class someone else took with who took it.
+/// In the lobby, marks each class someone else took with who took it. A gun
+/// still to buy stands back, and lights only while the bank covers it.
 fn style_choices(
     loadout: Res<LocalLoadout>,
-    state: Res<State<GameState>>,
-    local: Res<LocalId>,
-    roster: Option<Single<&Roster>>,
+    (progression, mode): (Res<Progression>, Res<NetMode>),
+    (accepted, server, identity): (Option<Res<AcceptedGuns>>, Option<Res<ServerKey>>, Option<Res<Identity>>),
+    (state, local, roster): (Res<State<GameState>>, Res<LocalId>, Option<Single<&Roster>>),
     mut cards: Query<(&Hovered, Has<Pressed>, &Choice, &mut BackgroundColor, &mut BorderColor)>,
     mut badges: Query<(&SlotBadge, &mut Text), Without<ClassNote>>,
     mut notes: Query<(&ClassNote, &mut Text, &mut TextColor)>,
@@ -2369,6 +2663,7 @@ fn style_choices(
     }
 
     let loadout = &loadout.0;
+    let guns = Guns::new(&mode, &progression, accepted.as_deref(), server.as_deref(), identity.as_deref());
     for (hovered, pressed, choice, mut background, mut border) in &mut cards {
         let chosen = match *choice {
             Choice::Class(class) => loadout.class == class && taken(class).is_none(),
@@ -2377,8 +2672,17 @@ fn style_choices(
             Choice::Gun(gun) => loadout.guns.contains(&gun),
         };
         let taken = matches!(*choice, Choice::Class(class) if taken(class).is_some());
+        let locked = match *choice {
+            Choice::Gun(gun) => guns.lock(gun).map(|(_, affordable)| affordable),
+            _ => None,
+        };
         let (bg, edge) = match (pressed, chosen, hovered.get()) {
             _ if taken => (Color::srgb(0.04, 0.04, 0.07), Color::NONE),
+            // Still to buy: dull as a skill rank's buy button.
+            (true, _, _) if locked == Some(true) => (BUTTON_PRESSED, GOLD),
+            (false, _, true) if locked == Some(true) => (BUTTON_DULL, GOLD),
+            (_, _, true) if locked == Some(false) => (BUTTON_DULL, GOLD_FAINT),
+            _ if locked.is_some() => (BUTTON_DULL, Color::NONE),
             (true, _, _) => (BUTTON_PRESSED, GOLD),
             (false, true, _) => (Color::srgb(0.2, 0.16, 0.07), GOLD),
             (false, false, true) => (BUTTON_HOVER, GOLD_FAINT),
@@ -2388,7 +2692,8 @@ fn style_choices(
         border.set_if_neq(BorderColor::all(edge));
     }
     for (badge, mut text) in &mut badges {
-        let slot = loadout.guns.iter().position(|&g| g == badge.0);
+        // No slot for a gun still to buy: its price shows instead.
+        let slot = loadout.guns.iter().position(|&g| g == badge.0).filter(|_| guns.carries(badge.0));
         let content = slot.map_or(String::new(), |i| (i + 1).to_string());
         if text.0 != content {
             text.0 = content;
@@ -2581,17 +2886,17 @@ fn update_host_hint(
 fn update_copy_buttons(
     time: Res<Time>,
     mut copied: ResMut<CopyFeedback>,
-    mut labels: Query<(&mut Text, &mut TextColor), With<CopyLabel>>,
+    mut labels: Query<(&CopyLabel, &mut Text, &mut TextColor)>,
 ) {
     if copied.timer > 0.0 {
         copied.timer = (copied.timer - time.delta_secs()).max(0.0);
     }
-    let (content, color) = match (copied.timer > 0.0, copied.failed) {
-        (false, _) => ("COPY", TEXT),
-        (true, false) => ("COPIED", COPIED_COLOR),
-        (true, true) => ("COPY FAILED", ERROR),
-    };
-    for (mut text, mut tint) in &mut labels {
+    for (copy, mut text, mut tint) in &mut labels {
+        let (content, color) = match (copied.timer > 0.0 && copied.what == Some(copy.0), copied.failed) {
+            (false, _) => ("COPY", TEXT),
+            (true, false) => ("COPIED", COPIED_COLOR),
+            (true, true) => ("COPY FAILED", ERROR),
+        };
         if text.0 != content {
             text.0 = content.into();
         }
@@ -2951,6 +3256,20 @@ struct CrewChip(usize);
 #[derive(Component)]
 struct LobbyHint;
 
+/// In the lobby's bottom-right corner, once it's known: the session's
+/// server's key, for hosts to trust each other's receipts by, and on the
+/// host, how many other servers it trusts.
+#[derive(Component)]
+struct ServerKeyPanel;
+
+/// The server's key's short form, which copies the whole key when clicked.
+#[derive(Component)]
+struct ServerKeyText;
+
+/// On the host, under its key: the servers it trusts, and how to add more.
+#[derive(Component)]
+struct TrustNote;
+
 /// A lobby button that only shows some of the time: START while the crew is
 /// all in the lobby, JOIN RUN while a joiner here could drop into a run.
 #[derive(Component, PartialEq, Eq)]
@@ -2970,10 +3289,13 @@ fn lobby_screen(
     mode: Res<NetMode>,
     mut focus: ResMut<TreeFocus>,
     mut message: ResMut<SkillMessage>,
+    mut pending: ResMut<PendingGuns>,
 ) {
     let hosting = matches!(*mode, NetMode::Host { .. });
     focus.0 = None;
     message.left = 0.0;
+    // A buy left unanswered in another session, or before a run, is forgotten.
+    pending.0.clear();
     commands
         .spawn((
             DespawnOnExit(GameState::Lobby),
@@ -3037,7 +3359,82 @@ fn lobby_screen(
             parent.spawn((LobbyHint, label("", 15.0, DIM)));
             parent.spawn(status_line());
             parent.spawn(corner_note(VERSION));
+            // Across from the build, clear of the buttons and notices in the
+            // centred column. Shown by `update_server_key`.
+            parent
+                .spawn((
+                    ServerKeyPanel,
+                    Node {
+                        position_type: PositionType::Absolute,
+                        bottom: Val::Px(14.0),
+                        right: Val::Px(18.0),
+                        max_width: Val::Px(286.0),
+                        flex_direction: FlexDirection::Column,
+                        align_items: AlignItems::FlexEnd,
+                        row_gap: Val::Px(2.0),
+                        display: Display::None,
+                        ..default()
+                    },
+                ))
+                .with_children(|panel| {
+                    panel
+                        .spawn(Node { column_gap: Val::Px(6.0), align_items: AlignItems::Baseline, ..default() })
+                        .with_children(|row| {
+                            row.spawn((label("SERVER KEY", 12.0, DIM), TextLayout::no_wrap()));
+                            copyable(row, (ServerKeyText, label("", 13.0, GOLD), TextLayout::no_wrap()), MenuCommand::CopyKey);
+                        });
+                    if hosting {
+                        panel.spawn((TrustNote, label("", 12.0, DIM), TextLayout::justify(Justify::Right)));
+                    }
+                });
         });
+}
+
+/// The key of the session's server, as the lobby shows it: the host's own,
+/// or on a joiner the one the host's challenge came with, once it has.
+fn shown_server_key(mode: &NetMode, identity: Option<&Identity>, server: Option<&ServerKey>) -> Option<trust::Key> {
+    let challenged = server.and_then(|s| s.0);
+    match mode {
+        NetMode::Host { .. } => identity.map(Identity::public).or(challenged),
+        NetMode::Join { .. } => challenged,
+        NetMode::Solo => None,
+    }
+}
+
+/// How many other servers' receipts the host takes, and how to add more.
+fn trust_note(trusted: usize) -> String {
+    let how = format!("to {TRUSTED_FILE} in the DOZD folder");
+    match trusted {
+        0 => format!("No other servers trusted yet: add their keys {how}"),
+        1 => format!("Trusts 1 other server: add more keys {how}"),
+        n => format!("Trusts {n} other servers: add more keys {how}"),
+    }
+}
+
+/// Shows the session's server's key in the lobby once it's known, and on the
+/// host how many other servers it trusts.
+fn update_server_key(
+    mode: Res<NetMode>,
+    (identity, server, trusted): (Option<Res<Identity>>, Option<Res<ServerKey>>, Option<Res<TrustedServers>>),
+    mut panel: Single<&mut Node, With<ServerKeyPanel>>,
+    mut key: Single<&mut Text, (With<ServerKeyText>, Without<TrustNote>)>,
+    mut note: Query<&mut Text, (With<TrustNote>, Without<ServerKeyText>)>,
+) {
+    let shown = shown_server_key(&mode, identity.as_deref(), server.as_deref());
+    let display = if shown.is_some() { Display::Flex } else { Display::None };
+    if panel.display != display {
+        panel.display = display;
+    }
+    let content = shown.as_ref().map(fingerprint).unwrap_or_default();
+    if key.0 != content {
+        key.0 = content;
+    }
+    let content = trust_note(trusted.map_or(0, |t| t.0.len()));
+    for mut note in &mut note {
+        if note.0 != content {
+            note.0 = content.clone();
+        }
+    }
 }
 
 /// Fills in the lobby, which works whatever the host is doing: a joiner who
@@ -3407,5 +3804,190 @@ mod tests {
         assert_eq!(taken_by(&roster, Gunner, 1), None, "not taken from its own holder");
         assert_eq!(taken_by(&roster, Hacker, 1), None);
         assert_eq!(waiting_on(&roster).as_deref(), Some("Sol"));
+    }
+
+    /// The gun cards' standing for `progress` on `track`, playing on
+    /// `server` (as this machine `me`) and carrying what it `accepted`.
+    fn guns<'a>(track: Track, progress: &'a Progress, accepted: &'a AcceptedGuns, server: Option<trust::Key>, me: Option<trust::Key>) -> Guns<'a> {
+        Guns { track, progress, accepted, server, me }
+    }
+
+    /// Whether a gun card's price line fits the 165 px column beside its
+    /// picture: the default font's characters are 0.6 of its 12 px wide.
+    fn fits_the_card(text: &str) -> bool {
+        text.chars().count() as f32 * 0.6 * 12.0 <= 166.0
+    }
+
+    #[test]
+    fn a_gun_to_buy_shows_its_price_until_bought() {
+        let none = AcceptedGuns::default();
+        let mut progress = Progress::default();
+        let solo = |progress: &Progress, gun| guns(Track::Solo, progress, &none, None, None).lock(gun);
+        assert_eq!(solo(&progress, GunKind::BlasterPistol), None, "stock guns are never locked");
+        assert_eq!(solo(&progress, GunKind::Annihilator), Some(("LOCKED - BUY 15,000 cr".into(), false)));
+        progress.credits = 15_000;
+        assert_eq!(solo(&progress, GunKind::Annihilator).map(|(_, affordable)| affordable), Some(true));
+        progress.buy_gun(GunKind::Annihilator).unwrap();
+        assert_eq!(solo(&progress, GunKind::Annihilator), None);
+        // Bought solo, it's still to buy on a server.
+        let here = Identity::ephemeral().public();
+        let lock = guns(Track::Multiplayer, &progress, &none, Some(here), None).lock(GunKind::Annihilator);
+        assert_eq!(lock, Some(("LOCKED - BUY 15,000 cr".into(), false)));
+    }
+
+    #[test]
+    fn a_multiplayer_gun_says_where_it_was_bought() {
+        let gun = GunKind::Annihilator;
+        let (here, elsewhere, me) = (Identity::ephemeral(), Identity::ephemeral(), Identity::ephemeral().public());
+        let none = AcceptedGuns::default();
+        let mut progress = Progress::default();
+        progress.credits = 20_000;
+        let lock = |progress: &Progress, accepted: &AcceptedGuns, server| guns(Track::Multiplayer, progress, accepted, server, Some(me)).lock(gun);
+        assert_eq!(lock(&progress, &none, Some(here.public())), Some(("LOCKED - BUY 15,000 cr".into(), true)));
+
+        progress.add_receipt(trust::Receipt::issue(&elsewhere, me, gun));
+        assert_eq!(lock(&progress, &none, Some(here.public())), Some(("NOT TRUSTED - 15,000 cr".into(), true)));
+        assert_eq!(lock(&progress, &none, None), Some(("CHECKING RECEIPT".into(), false)), "before the host's challenge");
+        // A server that trusts the other one lets it be carried.
+        assert_eq!(lock(&progress, &AcceptedGuns(vec![gun]), Some(here.public())), None);
+        // Short of a second purchase, it stays dim.
+        let mut poorer = progress.clone();
+        poorer.credits = 1_000;
+        assert_eq!(lock(&poorer, &none, Some(here.public())).map(|(_, affordable)| affordable), Some(false));
+
+        // This server's own receipt is never bought twice while it checks it.
+        progress.add_receipt(trust::Receipt::issue(&here, me, gun));
+        assert_eq!(lock(&progress, &none, Some(here.public())), Some(("CHECKING RECEIPT".into(), false)));
+
+        // Another player's receipt counts for nothing.
+        let mut theirs = Progress::default();
+        theirs.credits = 20_000;
+        theirs.add_receipt(trust::Receipt::issue(&here, Identity::ephemeral().public(), gun));
+        assert_eq!(lock(&theirs, &none, Some(here.public())), Some(("LOCKED - BUY 15,000 cr".into(), true)));
+
+        for text in ["LOCKED - BUY 15,000 cr", "NOT TRUSTED - 15,000 cr", "CHECKING RECEIPT"] {
+            assert!(fits_the_card(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_bought_gun_is_equipped_only_into_a_free_slot() {
+        let gun = GunKind::Annihilator;
+        let mut roomy = Loadout { guns: vec![GunKind::BlasterPistol], ..default() };
+        let (text, color) = gun_bought(Ok(()), &mut roomy, gun);
+        assert_eq!((text.as_str(), color), ("Annihilator bought and equipped", GOLD));
+        assert_eq!(roomy.guns, [GunKind::BlasterPistol, gun]);
+        // Bought again while equipped, it isn't dropped.
+        gun_bought(Ok(()), &mut roomy, gun);
+        assert_eq!(roomy.guns, [GunKind::BlasterPistol, gun]);
+
+        let mut full = Loadout::default();
+        assert!(full.is_full());
+        let before = full.guns.clone();
+        let (text, _) = gun_bought(Ok(()), &mut full, gun);
+        assert!(text.contains("slots are full"), "{text}");
+        assert_eq!(full.guns, before);
+
+        let mut short = Loadout { guns: vec![GunKind::BlasterPistol], ..default() };
+        let (text, color) = gun_bought(Err(BuyError::Short(2_500)), &mut short, gun);
+        assert_eq!((text.as_str(), color), ("Need 2,500 cr more to buy the Annihilator", ERROR));
+        assert_eq!(short.guns, [GunKind::BlasterPistol], "an unbought gun is never equipped");
+    }
+
+    /// A lobby with the loadout's card for `gun`, clicked by a joiner whose
+    /// multiplayer bank holds `credits`, once the host's challenge with
+    /// `server` came (if it has).
+    fn click_in_the_lobby(gun: GunKind, credits: u64, server: Option<trust::Key>) -> (App, Entity) {
+        let mut progression = Progression::default();
+        progression.get_mut(Track::Multiplayer).credits = credits;
+        let mut app = App::new();
+        app.add_message::<BuyGun>()
+            .insert_resource(State::new(GameState::Lobby))
+            .insert_resource(LocalId(7))
+            .insert_resource(LocalLoadout(Loadout { guns: vec![GunKind::BlasterPistol], ..default() }))
+            .insert_resource(NetMode::Join { addr: "127.0.0.1:5000".parse().unwrap(), code: "ABCDEF".into() })
+            .insert_resource(progression)
+            .insert_resource(ServerKey(server))
+            .init_resource::<AcceptedGuns>()
+            .init_resource::<Notice>()
+            .init_resource::<SkillMessage>()
+            .init_resource::<PendingGuns>()
+            .add_observer(choice_actions);
+        let card = app.world_mut().spawn(Choice::Gun(gun)).id();
+        (app, card)
+    }
+
+    fn click(app: &mut App, card: Entity) {
+        app.world_mut().trigger(Activate { entity: card });
+        app.world_mut().flush();
+    }
+
+    fn asked(app: &App) -> Vec<GunKind> {
+        app.world().resource::<Messages<BuyGun>>().iter_current_update_messages().map(|m| m.0).collect()
+    }
+
+    #[test]
+    fn a_multiplayer_click_asks_the_server_and_changes_nothing_else() {
+        let gun = GunKind::Annihilator;
+        let (mut app, card) = click_in_the_lobby(gun, 20_000, Some(Identity::ephemeral().public()));
+        let (progression, loadout) = (app.world().resource::<Progression>().clone(), app.world().resource::<LocalLoadout>().0.clone());
+        click(&mut app, card);
+        assert_eq!(asked(&app), [gun]);
+        assert_eq!(app.world().resource::<SkillMessage>().text, "Buying the Annihilator from this server...");
+        assert_eq!(app.world().resource::<PendingGuns>().0, [gun]);
+        assert_eq!(*app.world().resource::<Progression>(), progression, "the bank pays once the receipt comes back");
+        assert_eq!(app.world().resource::<LocalLoadout>().0, loadout, "not equipped before the server lets it be carried");
+        // Not asked twice while the server answers.
+        click(&mut app, card);
+        assert_eq!(asked(&app), [gun]);
+
+        let (mut app, card) = click_in_the_lobby(gun, 12_500, Some(Identity::ephemeral().public()));
+        click(&mut app, card);
+        assert!(asked(&app).is_empty());
+        assert_eq!(app.world().resource::<SkillMessage>().text, "Need 2,500 cr more to buy the Annihilator");
+
+        let (mut app, card) = click_in_the_lobby(gun, 20_000, None);
+        click(&mut app, card);
+        assert!(asked(&app).is_empty(), "not before the host has checked what's bought");
+        assert_eq!(app.world().resource::<SkillMessage>().text, "Waiting for the host to check your purchases...");
+    }
+
+    #[test]
+    fn a_gun_bought_on_the_server_is_equipped_once_accepted_into_a_free_slot_only() {
+        let gun = GunKind::Annihilator;
+        let mut pending = vec![gun];
+        let mut roomy = Loadout { guns: vec![GunKind::BlasterPistol], ..default() };
+        assert_eq!(take_bought(&mut pending, &AcceptedGuns::default(), &mut roomy), None, "not before the server accepts it");
+        assert_eq!((pending.as_slice(), roomy.guns.as_slice()), ([gun].as_slice(), [GunKind::BlasterPistol].as_slice()));
+        let accepted = AcceptedGuns(vec![gun]);
+        let (text, _) = take_bought(&mut pending, &accepted, &mut roomy).unwrap();
+        assert_eq!(text, "Annihilator bought on this server and equipped");
+        assert_eq!(roomy.guns, [GunKind::BlasterPistol, gun]);
+        assert!(pending.is_empty());
+
+        let mut full = Loadout::default();
+        let before = full.guns.clone();
+        let (text, _) = take_bought(&mut vec![gun], &accepted, &mut full).unwrap();
+        assert!(text.starts_with("Annihilator bought on this server. All"), "{text}");
+        assert_eq!(full.guns, before);
+
+        // Accepted without being bought just now, e.g. on joining: left as is.
+        let mut other = Loadout { guns: vec![GunKind::BlasterPistol], ..default() };
+        assert_eq!(take_bought(&mut Vec::new(), &accepted, &mut other), None);
+        assert_eq!(other.guns, [GunKind::BlasterPistol]);
+    }
+
+    #[test]
+    fn the_lobby_shows_the_servers_key_once_known() {
+        let (host, challenged) = (Identity::ephemeral(), ServerKey(Some([7; 32])));
+        let hosting = NetMode::Host { port: DEFAULT_PORT, code: "ABCDEF".into() };
+        let joining = NetMode::Join { addr: "127.0.0.1:5000".parse().unwrap(), code: "ABCDEF".into() };
+        assert_eq!(shown_server_key(&hosting, Some(&host), None), Some(host.public()));
+        assert_eq!(shown_server_key(&joining, Some(&host), Some(&challenged)), Some([7; 32]), "the host's, not this machine's");
+        assert_eq!(shown_server_key(&joining, Some(&host), Some(&ServerKey(None))), None);
+        assert_eq!(shown_server_key(&NetMode::Solo, Some(&host), Some(&challenged)), None);
+        assert_eq!(trust_note(0), "No other servers trusted yet: add their keys to trusted-servers.txt in the DOZD folder");
+        assert_eq!(trust_note(1), "Trusts 1 other server: add more keys to trusted-servers.txt in the DOZD folder");
+        assert_eq!(trust_note(3), "Trusts 3 other servers: add more keys to trusted-servers.txt in the DOZD folder");
     }
 }

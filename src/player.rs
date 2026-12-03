@@ -13,11 +13,14 @@ use crate::class::{Ability, Boons, CrewNames, LASER_SLOW, Laser, LocalLoadout, L
 use crate::crew::JoinOrder;
 use crate::combat::{Fade, Health, Hurtbox, Shake, Team};
 use crate::guns::Arsenal;
-use crate::net::{ChooseLoadout, EndSession, HOST_ID, LocalId, LocalPlayer, NetMode, PlayerInput, StartSession, TakePart, authority};
+use crate::net::{
+    ChooseLoadout, EndSession, HOST_ID, LocalId, LocalPlayer, NetMode, PlayerInput, StartSession, Stripped, TakePart, authority,
+};
 use crate::mission::MissionStatus;
 use crate::perks::{PerkKind, Perks};
 use crate::room::{Heist, RoomGrid, TILE};
 use crate::stats::RunStats;
+use crate::trust::{Proven, Vetting, strip_unbought};
 use crate::vault::Looting;
 use crate::{GameState, Level, PIXEL_SCALE, Rng};
 
@@ -60,9 +63,17 @@ impl Plugin for PlayerPlugin {
                 PreUpdate,
                 ((receive_loadouts, receive_take_part).chain(), receive_input)
                     .after(ServerSystems::Receive)
+                    .after(Vetting)
                     .run_if(authority),
             )
             .add_systems(OnEnter(ClientState::Connected), send_loadout)
+            .add_systems(
+                Update,
+                send_loadout
+                    .run_if(resource_changed::<LocalLoadout>)
+                    .run_if(in_state(ClientState::Connected))
+                    .run_if(in_state(GameState::Menu)),
+            )
             .add_systems(
                 Update,
                 move_players.run_if(in_state(GameState::Playing)).run_if(authority),
@@ -494,7 +505,10 @@ fn on_client_joined(
     }
 }
 
-/// Tells the host which class and guns this machine's pirate brings.
+/// Tells the host which class and guns this machine's pirate brings: on
+/// connecting, and again on any change while waiting in the menu for the
+/// host's world, such as a gun coming back once the host accepts its receipt
+/// (the lobby sends its own changes).
 fn send_loadout(local: Res<LocalLoadout>, mut messages: MessageWriter<ChooseLoadout>) {
     messages.write(ChooseLoadout(local.0.clone()));
 }
@@ -502,7 +516,7 @@ fn send_loadout(local: Res<LocalLoadout>, mut messages: MessageWriter<ChooseLoad
 fn receive_loadouts(
     mut commands: Commands,
     mut messages: MessageReader<FromClient<ChooseLoadout>>,
-    clients: Query<(&NetworkId, Has<AuthorizedClient>), Without<Refused>>,
+    clients: Query<(&NetworkId, Has<AuthorizedClient>, Option<&Proven>), Without<Refused>>,
     local: Res<LocalLoadout>,
     mut loadouts: ResMut<Loadouts>,
     mut names: ResMut<CrewNames>,
@@ -511,16 +525,17 @@ fn receive_loadouts(
     heist: Res<Heist>,
     state: Res<State<GameState>>,
     wants_in: Res<WantsIn>,
+    mut stripped: MessageWriter<ToClients<Stripped>>,
 ) {
     let mut aboard = aboard(players);
     for FromClient { client_id, message } in messages.read() {
-        let Some((id, authorized)) = client_id.entity().and_then(|e| clients.get(e).ok()) else { continue };
+        let Some((id, authorized, proven)) = client_id.entity().and_then(|e| clients.get(e).ok()) else { continue };
         let id = id.get();
         // Once aboard, a pirate keeps their class, guns and name until the lobby.
         if *state.get() != GameState::Lobby && aboard.iter().any(|&(o, _)| o == id) {
             continue;
         }
-        let loadout = message.0.clone().sanitized();
+        let mut loadout = message.0.clone().sanitized();
         // Their name holds whatever becomes of the class they asked for.
         names.0.insert(id, loadout.name.clone());
         if let Some(held) = loadouts.0.get_mut(&id) {
@@ -533,6 +548,12 @@ fn receive_loadouts(
         if taken {
             info!("client {id} asked for {}, which is taken", loadout.class.name());
             continue;
+        }
+        // Guns with a price only with a receipt this server accepts (see `trust`).
+        let taken = strip_unbought(&mut loadout, proven.map_or(&[], |p| &p.guns));
+        if !taken.is_empty() {
+            info!("took {taken:?} out of client {id}'s loadout: no receipt accepted for them");
+            stripped.write(ToClients { targets: SendTargets::Single(*client_id), message: Stripped(taken) });
         }
         if authorized && wants_in.0.contains(&id) {
             spawn_joiner(&mut commands, id, &loadout, &mut aboard, grid.as_deref(), &heist, &state);
@@ -1169,6 +1190,48 @@ mod tests {
         let entry = roster_entry(&mut app).unwrap();
         assert_eq!((entry.class, entry.name.as_str()), (Some(PirateClass::Engineer), "Zed"));
         assert_eq!(pirate_name(&mut app).as_deref(), Some("Zed"));
+    }
+
+    #[test]
+    fn a_joiners_gun_without_an_accepted_receipt_is_swapped_for_the_pistol() {
+        use crate::guns::GunKind;
+        use crate::trust::Proven;
+
+        #[derive(Resource, Default)]
+        struct Told(Vec<(Option<ClientId>, Vec<GunKind>)>);
+        let mut app = host();
+        app.init_resource::<Told>().add_systems(Update, |mut sent: MessageReader<ToClients<Stripped>>, mut told: ResMut<Told>| {
+            for ToClients { targets, message } in sent.read() {
+                let to = if let SendTargets::Single(client) = targets { Some(*client) } else { None };
+                told.0.push((to, message.0.clone()));
+            }
+        });
+        let client = host_with_joiner(&mut app);
+        let guns = vec![GunKind::PulseRifle, GunKind::Annihilator, GunKind::ScatterCannon];
+        let send = |app: &mut App| {
+            let loadout = Loadout { guns: guns.clone(), ..Loadout::new(PirateClass::Engineer) };
+            app.world_mut().write_message(FromClient { client_id: ClientId::Client(client), message: ChooseLoadout(loadout) });
+            app.update();
+            app.update();
+        };
+        let kept = |app: &App| app.world().resource::<Loadouts>().0[&JOINER].guns.clone();
+
+        send(&mut app);
+        assert_eq!(kept(&app), [GunKind::PulseRifle, GunKind::BlasterPistol, GunKind::ScatterCannon]);
+        let told = &app.world().resource::<Told>().0;
+        assert_eq!(*told, [(Some(ClientId::Client(client)), vec![GunKind::Annihilator])], "and they're told");
+
+        // Proved, with no receipt for it: still out.
+        app.world_mut().entity_mut(client).insert(Proven { key: [1; 32], guns: vec![] });
+        send(&mut app);
+        assert_eq!(kept(&app)[1], GunKind::BlasterPistol);
+        assert_eq!(app.world().resource::<Told>().0.len(), 2);
+
+        // Accepted: kept as sent.
+        app.world_mut().entity_mut(client).insert(Proven { key: [1; 32], guns: vec![GunKind::Annihilator] });
+        send(&mut app);
+        assert_eq!(kept(&app), guns);
+        assert_eq!(app.world().resource::<Told>().0.len(), 2, "nothing to tell");
     }
 
     #[test]

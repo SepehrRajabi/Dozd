@@ -2,8 +2,9 @@
 //! get richer and nastier the deeper the crew goes. The vault room is sealed off
 //! behind a single gate ('G'), the only way in. Vending machines ('m') and
 //! anti-matter containers ('a') go in last, from a stream of their own, so the
-//! rest of a deck is the same with or without them. Deterministic integer maths
-//! only, so every machine builds the same deck from `(seed, deck)`.
+//! rest of a deck is the same with or without them; then the doorways that get
+//! a blockade, from another stream, without changing a tile. Deterministic
+//! integer maths only, so every machine builds the same deck from `(seed, deck)`.
 
 use std::cmp::Reverse;
 use std::collections::VecDeque;
@@ -31,6 +32,10 @@ pub struct Layout {
     /// Where the vault's keeper waits: across the vault from the gate, so the
     /// crew is let in at a distance from it.
     pub keeper: (usize, usize),
+    /// Doorways that get a blockade: each the two open tiles side by side in
+    /// a room's wall where a corridor meets it (see `doorways`). The tiles
+    /// stay as they are; a blockade only bars them while it's raised.
+    pub blockades: Vec<[(usize, usize); 2]>,
 }
 
 /// xorshift; `Rng` in main uses floats, which we avoid here.
@@ -152,12 +157,16 @@ const PERK_TABLE: &[(char, u32)] = &[('1', 3), ('2', 3), ('3', 2), ('4', 2), ('5
 
 /// Mixed into the seed for the fixtures' own stream.
 const FIXTURE_SALT: u32 = 0x6B43_A9B5;
+/// Mixed into the seed for the blockades' own stream.
+const BLOCKADE_SALT: u32 = 0x2C1B_3C6D;
 
 pub fn generate(seed: u32, deck: u8, decks: u8) -> Layout {
     let Draft { mut layout, attempt, rooms, start } = draft(seed, deck, decks);
     let mut rng = Gen::new(seed ^ FIXTURE_SALT, deck, attempt);
-    let rooms: Vec<Rect> = (1..rooms.len()).filter(|&i| i != start).map(|i| rooms[i]).collect();
-    place_fixtures(&mut rng, &mut layout.tiles, &rooms, deck);
+    let fixture_rooms: Vec<Rect> = (1..rooms.len()).filter(|&i| i != start).map(|i| rooms[i]).collect();
+    place_fixtures(&mut rng, &mut layout.tiles, &fixture_rooms, deck);
+    let mut rng = Gen::new(seed ^ BLOCKADE_SALT, deck, attempt);
+    layout.blockades = place_blockades(&mut rng, &layout.tiles, &rooms[1..], deck);
     layout
 }
 
@@ -289,7 +298,7 @@ fn try_generate(seed: u32, deck: u8, decks: u8, attempt: u32) -> Option<Draft> {
 
     let Rect { x, y, w, h } = rooms[goal];
     let vault_room = (x, y, w, h);
-    let layout = Layout { tiles, spawn, vault, gate, vault_room, gate_outside, gate_inside, keeper };
+    let layout = Layout { tiles, spawn, vault, gate, vault_room, gate_outside, gate_inside, keeper, blockades: Vec::new() };
     Some(Draft { layout, attempt, rooms, start })
 }
 
@@ -309,6 +318,53 @@ fn place_fixtures(rng: &mut Gen, tiles: &mut [Vec<char>], rooms: &[Rect], deck: 
             }
         }
     }
+}
+
+/// Up to `2 + deck` of `rooms`' doorways (never the vault room's: pass the
+/// rest), picked at random, each once.
+fn place_blockades(rng: &mut Gen, tiles: &[Vec<char>], rooms: &[Rect], deck: u8) -> Vec<[(usize, usize); 2]> {
+    let mut doors: Vec<[(usize, usize); 2]> = rooms.iter().flat_map(|room| doorways(tiles, room)).collect();
+    let want = (2 + deck as usize).min(doors.len());
+    (0..want).map(|_| doors.swap_remove(rng.range(0, doors.len() - 1))).collect()
+}
+
+/// Where corridors meet `room`: along each side of its wall ring (corners
+/// aside), every run of exactly two open tiles walled at both ends, with open
+/// floor on the room's side and the corridor's of both tiles.
+fn doorways(tiles: &[Vec<char>], room: &Rect) -> Vec<[(usize, usize); 2]> {
+    let ring = room.grown(1);
+    let (left, right, top, bottom) = (ring.x, ring.x + ring.w - 1, ring.y, ring.y + ring.h - 1);
+    // Each side, corner to corner, and the way out of the room from it.
+    let sides: [(Vec<(usize, usize)>, (isize, isize)); 4] = [
+        ((left..=right).map(|x| (x, top)).collect(), (0, -1)),
+        ((left..=right).map(|x| (x, bottom)).collect(), (0, 1)),
+        ((top..=bottom).map(|y| (left, y)).collect(), (-1, 0)),
+        ((top..=bottom).map(|y| (right, y)).collect(), (1, 0)),
+    ];
+    let open = |(x, y): (usize, usize)| is_open(tiles[y][x]);
+    let step = |(x, y): (usize, usize), (dx, dy): (isize, isize)| (x.wrapping_add_signed(dx), y.wrapping_add_signed(dy));
+    let mut doors = Vec::new();
+    for (line, out) in sides {
+        let mut i = 1;
+        while i < line.len() - 1 {
+            if !open(line[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < line.len() - 1 && open(line[i]) {
+                i += 1;
+            }
+            // `line[start..i]` is a run of open tiles, corners left out.
+            let run = &line[start..i];
+            let walled = tiles[line[start - 1].1][line[start - 1].0] == '#' && tiles[line[i].1][line[i].0] == '#';
+            let through = run.iter().all(|&tile| open(step(tile, out)) && open(step(tile, (-out.0, -out.1))));
+            if run.len() == 2 && walled && through {
+                doors.push([run[0], run[1]]);
+            }
+        }
+    }
+    doors
 }
 
 /// Top-left tile of the 2x2 vault, dead centre in the vault room.
@@ -831,6 +887,83 @@ mod tests {
                 assert_eq!((bare.spawn, bare.vault, bare.gate, bare.keeper), (full.spawn, full.vault, full.gate, full.keeper));
             }
         }
+    }
+
+    #[test]
+    fn blockades_stand_in_doorways_where_corridors_meet_rooms() {
+        let mut short = 0;
+        for decks in [1, 3] {
+            for seed in 1..400 {
+                for deck in 0..decks {
+                    let Draft { rooms, .. } = draft(seed, deck, decks);
+                    let layout = generate(seed, deck, decks);
+                    let tiles = &layout.tiles;
+                    let at = |(x, y): (usize, usize)| tiles[y][x];
+                    let doors: usize = rooms[1..].iter().map(|room| doorways(tiles, room).len()).sum();
+                    let want = 2 + deck as usize;
+                    assert_eq!(layout.blockades.len(), want.min(doors), "seed {seed} deck {deck}/{decks}: {doors} doorways");
+                    short += usize::from(doors < want);
+                    for (i, &[a, b]) in layout.blockades.iter().enumerate() {
+                        let msg = format!("seed {seed} deck {deck}/{decks}: blockade {a:?} {b:?}");
+                        assert!(!layout.blockades[..i].iter().any(|other| other.contains(&a) || other.contains(&b)), "{msg} twice");
+                        assert!(is_open(at(a)) && is_open(at(b)) && at(a) != 'G' && at(b) != 'G', "{msg} not open");
+                        // Side by side, in the wall ring of a room besides the vault's.
+                        assert_eq!(a.0.abs_diff(b.0) + a.1.abs_diff(b.1), 1, "{msg} apart");
+                        let vertical = a.0 == b.0;
+                        let room = rooms[1..]
+                            .iter()
+                            .find(|room| {
+                                // On one of its sides, corners aside.
+                                let ring = room.grown(1);
+                                if vertical {
+                                    (a.0 == ring.x || a.0 == ring.x + ring.w - 1) && a.1.min(b.1) > ring.y && a.1.max(b.1) < ring.y + ring.h - 1
+                                } else {
+                                    (a.1 == ring.y || a.1 == ring.y + ring.h - 1) && a.0.min(b.0) > ring.x && a.0.max(b.0) < ring.x + ring.w - 1
+                                }
+                            })
+                            .unwrap_or_else(|| panic!("{msg} not in a room's wall"));
+                        assert!(!rooms[0].grown(1).contains(a), "{msg} at the vault room");
+                        // Walled at both ends along the wall.
+                        let (lo, hi) = (if vertical { a.1.min(b.1) } else { a.0.min(b.0) }, if vertical { a.1.max(b.1) } else { a.0.max(b.0) });
+                        let ends = if vertical { [(a.0, lo - 1), (a.0, hi + 1)] } else { [(lo - 1, a.1), (hi + 1, a.1)] };
+                        assert!(ends.iter().all(|&end| at(end) == '#'), "{msg} not walled at its ends");
+                        // Open floor through it, from the room to the corridor.
+                        for (x, y) in [a, b] {
+                            let across = if vertical { [(x - 1, y), (x + 1, y)] } else { [(x, y - 1), (x, y + 1)] };
+                            assert!(across.iter().all(|&t| is_open(at(t))), "{msg}: shut off across ({x},{y})");
+                            assert!(across.iter().any(|&t| room.contains(t)), "{msg}: not into the room");
+                        }
+                    }
+                }
+            }
+        }
+        // Most decks have doorways enough.
+        assert!(short < 100, "{short} decks short of doorways");
+    }
+
+    #[test]
+    fn blockades_leave_every_tile_as_it_was() {
+        for seed in 1..300 {
+            for deck in 0..3 {
+                // The deck built without them: the draft and its fixtures.
+                let Draft { mut layout, attempt, rooms, start } = draft(seed, deck, 3);
+                let mut rng = Gen::new(seed ^ FIXTURE_SALT, deck, attempt);
+                let rooms: Vec<Rect> = (1..rooms.len()).filter(|&i| i != start).map(|i| rooms[i]).collect();
+                place_fixtures(&mut rng, &mut layout.tiles, &rooms, deck);
+                let full = generate(seed, deck, 3);
+                assert!(layout.blockades.is_empty());
+                assert_eq!(layout.tiles, full.tiles, "seed {seed} deck {deck}");
+                assert_eq!((layout.spawn, layout.vault, layout.gate, layout.keeper), (full.spawn, full.vault, full.gate, full.keeper));
+            }
+        }
+    }
+
+    #[test]
+    fn same_seed_same_blockades() {
+        for deck in 0..3 {
+            assert_eq!(generate(42, deck, 3).blockades, generate(42, deck, 3).blockades);
+        }
+        assert!((1..20).any(|seed| generate(seed, 1, 3).blockades != generate(seed + 1, 1, 3).blockades));
     }
 
     #[test]

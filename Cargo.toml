@@ -32,6 +32,10 @@ bevy = { version = "0.20.1", default-features = false, features = [
 bevy_replicon = "0.45.8"
 bevy_replicon_renet = "0.21"
 serde = { version = "1.0.229", features = ["derive"] }
+# Signing: each machine's identity, and the receipts servers sign for guns
+# bought on them (see `trust`).
+ed25519-dalek = "3.0.0"
+getrandom = "0.4.3"
 
 # Wayland's client library is found when the game starts, not linked in, so
 # Linux builds need nothing but libc to link and cross-build from anywhere.

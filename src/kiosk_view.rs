@@ -1,16 +1,22 @@
-//! How vending machines and anti-matter containers look (see `kiosk.rs`).
-//! Everything hangs off children, so the replicated `Transform` is never
-//! touched. Fixtures sit at z 3, under loot (5), guards (8) and pirates (10).
+//! How vending machines, anti-matter containers and blockades look (see
+//! `kiosk.rs`). Everything hangs off children, so the replicated `Transform`
+//! is never touched. Fixtures sit at z 3, under loot (5), guards (8) and
+//! pirates (10).
 
 use bevy::prelude::*;
 
+use crate::abilities::Active;
+use crate::class::Ability;
 use crate::combat::Health;
-use crate::kiosk::{self, ANTIMATTER_COLOR, AntimatterTank, TANK_TRIGGER, TankState, VendPick, VendingMachine};
+use crate::kiosk::{
+    self, ANTIMATTER_COLOR, AntimatterTank, BLOCKADE_COLOR, Blockade, TANK_TRIGGER, TankState, VendPick, VendingMachine,
+};
 use crate::loot::{self, LootKind};
 use crate::net::LocalPlayer;
 use crate::perks::PerkKind;
-use crate::player::{PirateStatus, Player};
+use crate::player::{LocalAim, PirateStatus, Player};
 use crate::ring_view::AuraRing;
+use crate::room::TILE;
 use crate::PIXEL_SCALE;
 
 /// The machine stands on its tile with its head over the one behind: its
@@ -38,13 +44,28 @@ const PRIME_ON: f32 = 0.08;
 /// Seconds the trigger ring takes to swell out once it's primed.
 const RING_GROW: f32 = 0.25;
 
+/// An emitter post's sprite. One stands on the wall at each end of its
+/// doorway, its inner edge on the doorway's edge, so its lens lines up with
+/// the field.
+const POST_SIZE: Vec2 = Vec2::new(10.0, 12.0);
+/// The seconds left raised show just off the field, on the floor beside it.
+const BLOCKADE_COUNTDOWN_OFF: f32 = 10.0;
+/// Seconds between blinks in a raised blockade's last `BLOCKADE_WARN`
+/// seconds, and how long each stays lit.
+const BLOCKADE_WARN: u32 = 2;
+const DROP_BLINK: f32 = 0.3;
+const DROP_ON: f32 = 0.18;
+/// Seconds between the field's crackle shifting.
+const SHIMMER: f32 = 0.09;
+
 pub struct KioskViewPlugin;
 
 impl Plugin for KioskViewPlugin {
     fn build(&self, app: &mut App) {
         app.add_observer(dress_vending)
             .add_observer(dress_tank)
-            .add_systems(Update, (draw_vending, draw_tanks));
+            .add_observer(dress_blockade)
+            .add_systems(Update, (draw_vending, draw_tanks, draw_blockades));
     }
 }
 
@@ -125,6 +146,7 @@ fn browsed(
     loot: &Query<&Transform, With<LootKind>>,
     machines: &Query<(Entity, &VendingMachine, &Transform)>,
     tanks: &Query<(&AntimatterTank, &Transform)>,
+    blockades: &Query<&Transform, With<Blockade>>,
 ) -> Option<(Entity, PerkKind)> {
     let (player, health, transform, pick) = *player?;
     let pos = transform.translation.truncate();
@@ -140,7 +162,8 @@ fn browsed(
         .iter()
         .filter(|(a, _)| a.state != TankState::Spent)
         .map(|(_, t)| (None, t.translation.truncate()));
-    let machine = kiosk::nearest_fixture(pos, machines.chain(tanks)).flatten()?;
+    let blockades = blockades.iter().map(|t| (None, t.translation.truncate()));
+    let machine = kiosk::nearest_fixture(pos, machines.chain(tanks).chain(blockades)).flatten()?;
     Some((machine, pick.copied().unwrap_or_default().kind()))
 }
 
@@ -169,12 +192,13 @@ fn draw_vending(
     loot: Query<&Transform, With<LootKind>>,
     machines: Query<(Entity, &VendingMachine, &Transform)>,
     tanks: Query<(&AntimatterTank, &Transform)>,
+    blockades: Query<&Transform, With<Blockade>>,
     mut icons: Query<(&ChildOf, &mut VendIcon, &mut Sprite, &mut Visibility), Without<VendScreen>>,
     mut screens: Query<(&ChildOf, &mut Sprite), With<VendScreen>>,
     mut countdowns: Query<(&ChildOf, &mut Text2d, &mut Visibility), (With<VendCountdown>, Without<VendIcon>)>,
 ) {
     let t = time.elapsed_secs();
-    let browsed = browsed(player, &loot, &machines, &tanks);
+    let browsed = browsed(player, &loot, &machines, &tanks, &blockades);
     let shown = |entity: Entity, transform: &Transform| on_glass(entity, transform.translation.truncate(), browsed, t);
     for (parent, mut icon, mut sprite, mut visibility) in &mut icons {
         let Ok((_, machine, transform)) = machines.get(parent.parent()) else { continue };
@@ -307,5 +331,144 @@ fn draw_tanks(
         let grow = (clock.primed_for / RING_GROW).min(1.0);
         let flash = 1.0 - grow;
         ring.color = ANTIMATTER_COLOR.with_alpha(0.32 + 0.08 * (t * 6.0).sin() + 0.5 * flash);
+    }
+}
+
+/// An emitter post, on the wall at one end of a blockade's doorway.
+#[derive(Component)]
+struct BlockadePost;
+
+/// The light in a post's lens, over it: dim while the blockade is down.
+#[derive(Component)]
+struct BlockadeLens;
+
+/// The field across the doorway, shown while it's raised.
+#[derive(Component)]
+struct BlockadeField;
+
+/// Seconds it stays raised, beside the field.
+#[derive(Component)]
+struct BlockadeCountdown;
+
+fn dress_blockade(add: On<Add<Blockade>>, mut commands: Commands, assets: Res<AssetServer>, blockades: Query<&Blockade>) {
+    let Ok(blockade) = blockades.get(add.entity) else { return };
+    let along = blockade.along();
+    // From the middle of the doorway out past its end, to the middle of a post.
+    let out = TILE + (along * POST_SIZE / 2.0).length();
+    let field = if blockade.vertical { "sprites/kiosk/blockade_field_v.png" } else { "sprites/kiosk/blockade_field.png" };
+    let beside = along.perp() * -BLOCKADE_COUNTDOWN_OFF;
+    commands.entity(add.entity).insert(Visibility::default()).with_children(|parent| {
+        parent.spawn((
+            BlockadeField,
+            Visibility::Hidden,
+            Sprite { image: assets.load(field), color: Color::NONE, ..default() },
+            Transform::from_xyz(0.0, 0.0, 0.1),
+        ));
+        for side in [-1.0, 1.0] {
+            let at = (along * out * side).extend(0.2);
+            parent.spawn((BlockadePost, Sprite::from_image(assets.load("sprites/kiosk/blockade_post.png")), Transform::from_translation(at)));
+            parent.spawn((
+                BlockadeLens,
+                Sprite { image: assets.load("sprites/kiosk/blockade_lens.png"), color: Color::NONE, ..default() },
+                Transform::from_translation(at + Vec3::Z * 0.1),
+            ));
+        }
+        parent.spawn((
+            BlockadeCountdown,
+            Visibility::Hidden,
+            Text2d::new(""),
+            TextFont::from_font_size(5.0 * PIXEL_SCALE),
+            TextColor(BLOCKADE_COLOR.with_alpha(0.8)),
+            Transform::from_translation(beside.extend(0.4)).with_scale(Vec3::splat(1.0 / PIXEL_SCALE)),
+        ));
+    });
+}
+
+/// The blockade a Hacker's override would raise were the local pirate to
+/// press Q now, by the host's rule (`kiosk::override_target`): only while
+/// they're a Hacker in play with OVERRIDE ready.
+fn override_aimed(
+    player: Option<Single<(&Player, &Health, &Ability, &Transform), With<LocalPlayer>>>,
+    aim: &LocalAim,
+    blockades: &Query<(Entity, &Blockade, &Transform)>,
+) -> Option<Entity> {
+    let (player, health, ability, transform) = *player?;
+    let ready = player.active == Some(Active::Override) && ability.cooldown <= 0.0;
+    if !ready || health.is_dead() || player.status != PirateStatus::Active {
+        return None;
+    }
+    let spots = blockades.iter().map(|(e, _, t)| (e, t.translation.truncate()));
+    kiosk::override_target(transform.translation.truncate(), aim.target, spots)
+}
+
+/// Down, a blockade is just its two posts with their lenses dim. Raised, the
+/// lenses burn and the field crackles across the doorway, with the seconds
+/// left beside it, blinking out over its last `BLOCKADE_WARN`. The one the
+/// local Hacker's override would raise has its posts lit up and the field
+/// it would throw drawn faintly, so they can see what Q will do.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn draw_blockades(
+    time: Res<Time>,
+    aim: Res<LocalAim>,
+    player: Option<Single<(&Player, &Health, &Ability, &Transform), With<LocalPlayer>>>,
+    blockades: Query<(Entity, &Blockade, &Transform)>,
+    mut posts: Query<(&ChildOf, &mut Sprite), (With<BlockadePost>, Without<BlockadeLens>, Without<BlockadeField>)>,
+    mut lenses: Query<(&ChildOf, &mut Sprite), (With<BlockadeLens>, Without<BlockadePost>, Without<BlockadeField>)>,
+    mut fields: Query<(&ChildOf, &mut Sprite, &mut Visibility), (With<BlockadeField>, Without<BlockadePost>, Without<BlockadeLens>)>,
+    mut countdowns: Query<(&ChildOf, &mut Text2d, &mut Visibility), (With<BlockadeCountdown>, Without<BlockadeField>)>,
+) {
+    let t = time.elapsed_secs();
+    let aimed = override_aimed(player, &aim, &blockades);
+    // Lit, or between blinks as it's about to drop.
+    let lit = |b: &Blockade| b.raised() && (b.up > BLOCKADE_WARN || t % DROP_BLINK < DROP_ON);
+    for (parent, mut sprite) in &mut posts {
+        let Ok((entity, blockade, _)) = blockades.get(parent.parent()) else { continue };
+        let shade = if blockade.raised() || aimed == Some(entity) { Color::WHITE } else { Color::srgb(0.75, 0.75, 0.8) };
+        if sprite.color != shade {
+            sprite.color = shade;
+        }
+    }
+    for (parent, mut sprite) in &mut lenses {
+        let Ok((entity, blockade, _)) = blockades.get(parent.parent()) else { continue };
+        let aimed = aimed == Some(entity);
+        sprite.color = match (lit(blockade), aimed) {
+            (true, _) => {
+                let heat = if aimed { 0.55 } else { 0.25 };
+                BLOCKADE_COLOR.mix(&Color::WHITE, heat + 0.15 * (t * 7.0).sin())
+            }
+            (false, true) => BLOCKADE_COLOR.mix(&Color::WHITE, 0.3).with_alpha(0.65 + 0.3 * (t * 8.0).sin()),
+            (false, false) if blockade.raised() => BLOCKADE_COLOR.with_alpha(0.4),
+            (false, false) => BLOCKADE_COLOR.with_alpha(0.22),
+        };
+    }
+    for (parent, mut sprite, mut visibility) in &mut fields {
+        let Ok((entity, blockade, transform)) = blockades.get(parent.parent()) else { continue };
+        let ghost = !blockade.raised() && aimed == Some(entity);
+        let shown = lit(blockade) || ghost;
+        visibility.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
+        if !shown {
+            continue;
+        }
+        sprite.color = if ghost {
+            BLOCKADE_COLOR.with_alpha(0.16 + 0.06 * (t * 6.0).sin())
+        } else {
+            BLOCKADE_COLOR.mix(&Color::WHITE, 0.15 + 0.1 * (t * 9.0).sin()).with_alpha(0.75 + 0.15 * (t * 5.0).sin())
+        };
+        // The crackle shifts as the sprite flips about, staggered by where it
+        // stands so blockades in view don't shift together.
+        let at = transform.translation.truncate();
+        let step = (t / SHIMMER + at.x * 0.37 + at.y * 0.11).rem_euclid(4.0) as u32;
+        sprite.flip_x = step & 1 == 1;
+        sprite.flip_y = step & 2 == 2;
+    }
+    for (parent, mut text, mut visibility) in &mut countdowns {
+        let Ok((_, blockade, _)) = blockades.get(parent.parent()) else { continue };
+        visibility.set_if_neq(if blockade.raised() { Visibility::Inherited } else { Visibility::Hidden });
+        if blockade.raised() {
+            let left = format!("{}s", blockade.up);
+            if text.0 != left {
+                text.0 = left;
+            }
+        }
     }
 }

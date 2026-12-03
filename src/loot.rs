@@ -7,7 +7,7 @@ use crate::mission::Alarm;
 use crate::net::{LocalPlayer, authority};
 use crate::player::{Controls, PirateStatus, Player};
 use crate::hud::{self, HudSlot};
-use crate::kiosk::{self, ANTIMATTER_COLOR, AntimatterTank, TankState, VendPick, VendingMachine};
+use crate::kiosk::{self, ANTIMATTER_COLOR, AntimatterTank, BLOCKADE_COLOR, Blockade, TankState, VendPick, VendingMachine};
 use crate::perks::PerkKind;
 use crate::vault::{VAULT_REACH, Vault};
 use crate::{GameState, Level};
@@ -193,6 +193,7 @@ fn pick_up_loot(
 enum Fixture {
     Vending(VendingMachine),
     Tank(AntimatterTank),
+    Blockade(Blockade),
 }
 
 /// What E uses for a pirate standing somewhere.
@@ -203,12 +204,14 @@ enum InReach {
 
 /// Loose loot in reach comes first, then the fixture the host would pick
 /// (`kiosk::nearest_fixture`). A spent container has nothing left to offer,
-/// so it never stands in front of anything else.
+/// so it never stands in front of anything else; a blockade, raised or not,
+/// always takes the press.
 fn in_reach(
     pos: Vec2,
     loot: &Query<(Entity, &LootKind, &Transform)>,
     machines: &Query<(&VendingMachine, &Transform)>,
     tanks: &Query<(&AntimatterTank, &Transform)>,
+    blockades: &Query<(&Blockade, &Transform)>,
 ) -> Option<InReach> {
     if let Some((_, kind, _)) = nearest_loot(pos, loot.iter()) {
         return Some(InReach::Loot(kind));
@@ -218,7 +221,8 @@ fn in_reach(
         .iter()
         .filter(|(a, _)| a.state != TankState::Spent)
         .map(|(a, t)| (Fixture::Tank(*a), t.translation.truncate()));
-    kiosk::nearest_fixture(pos, machines.chain(tanks)).map(InReach::Fixture)
+    let blockades = blockades.iter().map(|(b, t)| (Fixture::Blockade(*b), t.translation.truncate()));
+    kiosk::nearest_fixture(pos, machines.chain(tanks).chain(blockades)).map(InReach::Fixture)
 }
 
 /// What E does at `fixture` with `credits` in the haul and `pick` picked on
@@ -233,6 +237,9 @@ fn fixture_prompt(fixture: Fixture, credits: u32, pick: PerkKind) -> (String, Co
         Fixture::Tank(a) if a.state != TankState::Idle => ("Armed  -  lure a guard close".into(), ANTIMATTER_COLOR),
         Fixture::Tank(a) if credits < a.price => (format!("Anti-matter  -  need {} cr", a.price), SHORT_COLOR),
         Fixture::Tank(a) => (format!("Arm anti-matter  ({} cr)", a.price), ANTIMATTER_COLOR),
+        Fixture::Blockade(b) if b.raised() => (format!("Blockade up  -  {}s", b.up), BLOCKADE_COLOR.mix(&hud::DIM, 0.4)),
+        Fixture::Blockade(b) if credits < b.price => (format!("Blockade  -  need {} cr", b.price), SHORT_COLOR),
+        Fixture::Blockade(b) => (format!("Raise blockade  ({} cr)", b.price), BLOCKADE_COLOR),
     }
 }
 
@@ -358,6 +365,7 @@ fn update_hud(
     vaults: Query<(&Vault, &Transform)>,
     machines: Query<(&VendingMachine, &Transform)>,
     tanks: Query<(&AntimatterTank, &Transform)>,
+    blockades: Query<(&Blockade, &Transform)>,
     mut haul_text: Single<&mut Text, (With<HaulText>, Without<ItemsText>, Without<PromptText>)>,
     mut items_text: Single<&mut Text, (With<ItemsText>, Without<PromptText>)>,
     mut panel: Single<&mut Node, With<PromptPanel>>,
@@ -372,7 +380,7 @@ fn update_hud(
     // The vault takes a while anyway, so it comes after anything else in reach.
     let pos = transform.translation.truncate();
     let pick = pick.copied().unwrap_or_default().kind();
-    let shown = match in_reach(pos, &loot, &machines, &tanks) {
+    let shown = match in_reach(pos, &loot, &machines, &tanks, &blockades) {
         Some(InReach::Loot(kind)) => Some((format!("Take {}  ({} cr)", kind.name(), kind.value()), kind.color())),
         Some(InReach::Fixture(fixture)) => Some(fixture_prompt(fixture, player.credits, pick)),
         None => vaults
@@ -398,12 +406,13 @@ fn update_hud(
 /// pirate is in play to browse it: every perk with
 /// its price there, gold if the haul covers it. The picked one is lit in its
 /// colour and marked; the rest are dimmed.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn update_shop(
     player: Option<Single<(&Player, &Health, &Transform, Option<&VendPick>), With<LocalPlayer>>>,
     loot: Query<(Entity, &LootKind, &Transform)>,
     machines: Query<(&VendingMachine, &Transform)>,
     tanks: Query<(&AntimatterTank, &Transform)>,
+    blockades: Query<(&Blockade, &Transform)>,
     panel: Single<(&mut Node, &mut BorderColor), (With<ShopPanel>, Without<ShopPart>)>,
     mut parts: Query<(
         &ShopPart,
@@ -421,7 +430,7 @@ fn update_shop(
         if health.is_dead() || player.status != PirateStatus::Active {
             return None;
         }
-        match in_reach(transform.translation.truncate(), &loot, &machines, &tanks) {
+        match in_reach(transform.translation.truncate(), &loot, &machines, &tanks, &blockades) {
             Some(InReach::Fixture(Fixture::Vending(m))) if m.ready() => Some((m, player.credits, pick.copied().unwrap_or_default().kind())),
             _ => None,
         }
@@ -472,5 +481,22 @@ fn update_shop(
         if let Some(mut color) = color {
             color.set_if_neq(TextColor(tint));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blockade_prompt_says_what_e_does() {
+        let pick = PerkKind::ALL[0];
+        let down = Blockade { vertical: false, up: 0, price: 300 };
+        assert_eq!(fixture_prompt(Fixture::Blockade(down), 300, pick).0, "Raise blockade  (300 cr)");
+        let (short, tint) = fixture_prompt(Fixture::Blockade(down), 299, pick);
+        assert_eq!((short.as_str(), tint), ("Blockade  -  need 300 cr", SHORT_COLOR));
+        // Raised, E does nothing, however much the haul holds.
+        let up = Blockade { up: 7, ..down };
+        assert_eq!(fixture_prompt(Fixture::Blockade(up), 5000, pick).0, "Blockade up  -  7s");
     }
 }

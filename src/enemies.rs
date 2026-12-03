@@ -12,7 +12,7 @@ use crate::mission::Alarm;
 use crate::net::authority;
 use crate::perks::{PerkKind, Perks};
 use crate::player::{PirateStatus, Player};
-use crate::room::{FlowField, RoomGrid};
+use crate::room::{FlowField, RoomGrid, Walker};
 use crate::{GameState, Level, Rng};
 
 /// How far a gunshot carries.
@@ -216,6 +216,11 @@ impl EnemyKind {
         })
     }
 
+    /// Half its collision box's width, against walls and blockades.
+    pub fn half(self) -> f32 {
+        self.stats().half
+    }
+
     fn stats(self) -> &'static EnemyStats {
         match self {
             Self::SentryDrone => &SENTRY_DRONE,
@@ -374,6 +379,16 @@ impl Enemy {
 
     pub fn is_hacked(&self) -> bool {
         self.hacked
+    }
+
+    pub fn kind(&self) -> EnemyKind {
+        self.kind
+    }
+
+    /// How it gets about: a raised blockade stops the station's guards, not
+    /// one a Hacker turned.
+    pub fn walker(&self) -> Walker {
+        if self.hacked { Walker::Crew } else { Walker::Guard }
     }
 
     /// Sets it down at `pos` on a new deck, fresh from the lift with the crew.
@@ -747,7 +762,13 @@ fn think(
         let dist = to_target.length();
         let dir = to_target.normalize_or(Vec2::X);
         let los = grid.line_of_sight(pos, target);
-        let chase = if los { dir } else { field.step(&grid, pos).unwrap_or(Vec2::ZERO) };
+        // Straight at them, unless a raised blockade is in the way of a
+        // station guard: then round it, or nowhere if it seals them out. It
+        // still sees, and shoots, through. A pirate standing in the doorway
+        // itself is as close as it gets pressed up against the blockade.
+        let barred = !hacked && !grid.barred_at(target) && !grid.unbarred_walk(pos, target, Vec2::splat(stats.half));
+        let straight = los && !barred;
+        let chase = if straight { dir } else { field.step(&grid, pos).unwrap_or(Vec2::ZERO) };
 
         match (enemy.kind, enemy.state) {
             (_, AiState::Idle) => {
@@ -1037,8 +1058,9 @@ fn move_enemies(
             continue;
         }
 
-        let new = grid.slide(pos, velocity * dt, Vec2::splat(stats.half));
-        // Pinned against a wall it goes nowhere: leave the transform be.
+        let new = grid.slide_as(enemy.walker(), pos, velocity * dt, Vec2::splat(stats.half));
+        // Pinned against a wall (or a raised blockade) it goes nowhere: leave
+        // the transform be.
         if new != pos {
             transform.translation.x = new.x;
             transform.translation.y = new.y;

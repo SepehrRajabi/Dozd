@@ -99,8 +99,9 @@ The lift down only goes once the whole crew still in the heist is aboard.
 
 ### Fixtures
 
-Two kinds of fixture stand around each deck, never in the room you arrive in
-or the vault room. Both are paid for out of the haul you're carrying, so
+Three kinds of fixture stand around each deck, never in or at the vault room,
+and vending machines and anti-matter containers never in the room you arrive
+in either. All three are paid for out of the haul you're carrying, so
 everything you spend is gone from what you take home.
 
 - **Vending machines:** one per deck, two on the last. Each holds every perk,
@@ -132,9 +133,24 @@ everything you spend is gone from what you take home.
     at its edge. That's enough to kill any ordinary guard.
   - It only hurts guards and bosses, and it's loud.
   - Any other container the blast reaches goes off too, armed or not.
+  - An Annihilator round bursts on a container it touches, and every container
+    its blast reaches goes off, armed or not, free of charge.
   - A spent container stays where it was as a scorched shell.
 
-If loot is in reach as well, E takes the loot first.
+- **Blockades:** two on the first deck, one more on each deck below, each
+  across a doorway two tiles wide where a corridor meets a room, with an
+  emitter post on the wall at either end. Press E beside one to raise it for
+  300 cr (450 cr on deck 2, 600 cr on deck 3).
+  - An amber field crackles across the doorway for 12 s, with the seconds left
+    beside it, and blinks over its last 2.
+  - While it's up, no guard of the station's gets through the doorway.
+    Pirates, hacked guards and every shot, the guards' included, pass as if it
+    weren't there, so a guard held back can still shoot through it.
+  - E does nothing at a blockade that's already up.
+  - A Hacker's override raises one for free (see [Pirates](#pirates)).
+
+If loot is in reach as well, E takes the loot first; otherwise it uses the
+nearest fixture.
 
 ## Getting out
 
@@ -263,6 +279,40 @@ classes, Shift+TAB and TAB (the triggers) either side of the tabs, LEFT and
 RIGHT (the d-pad) on either side of the skill paths, ENTER (A) on the buy
 button of the path picked, and ESC on DONE.
 
+Seven guns are there from the start. The eighth, the **Annihilator**, has to
+be bought first, for 15,000 cr out of the same banked credits the **SKILLS**
+tab spends (the **GUNS** tab shows what you have banked). Until you buy it, its
+card stays dimmed with its price; click it to buy it, and it's equipped if you
+have a free slot. It fires a slow mote of the anti-matter the containers hold,
+two to a magazine, that bursts on the first wall, guard or riot shield it
+meets, or at the end of its 240 px range. The blast reaches 48 px, dealing up
+to 170 damage, half that at its edge, and it hurts only guards and bosses. It
+bursts on an anti-matter container too, setting off every container its blast
+reaches. A Bulwark's mirror plate throws it back like any other shot, and a
+round thrown back sets off no containers. It's bought for
+good, separately in solo and multiplayer, like skill ranks. One bought solo
+sits out the multiplayer sessions you host or join and is back in your
+loadout for your next solo raid.
+
+In multiplayer, a gun with a price is bought from a server: in a crew lobby,
+click its card to buy it out of your multiplayer bank. The host signs a
+receipt for it, which you keep, and it's equipped if you have a free slot.
+Every machine has its own key (`identity.key` in the DOZD folder, made the
+first time the game runs; keep it private). On joining, you prove you hold
+yours and show your receipts. The host lets you carry a gun only if it signed
+the receipt itself or a server it trusts did. A receipt from any other server
+doesn't count there: the gun stays out of your loadout, you're told why, and
+its card reads NOT TRUSTED with the price to buy it there too. A loadout
+carrying a gun anyway (an older or modified game) has it swapped for the
+Blaster Pistol, with a notice saying why. The bank itself is still taken on
+your word.
+
+To trust another host's receipts, add their server key to
+`trusted-servers.txt` in the DOZD folder, one key a line (`#` starts a
+comment), and restart the game. The crew lobby shows the server's key in its
+bottom-right corner, and COPY copies it in full. A host's lobby also says how
+many other servers it trusts.
+
 Passives show as chips under your bars and on each crewmate's card, alongside
 a Doctor's ward.
 
@@ -270,11 +320,14 @@ a Doctor's ward.
 
 What you take home from each run is banked, and the **SKILLS** tab of the
 loadout spends it on your classes' skill trees. A path is bought rank by rank,
-and each path builds on one active ability, doing nothing while the other is
+and each path builds on one active ability, doing nothing while another is
 picked. The Bulwark's three paths all build on the riot shield; each one's
-first rank unlocks it and every rank after improves it. The Hacker's two paths
+first rank unlocks it and every rank after improves it. The Hacker's three paths
 each improve one of their abilities from the first rank, with nothing to
-unlock:
+unlock. The Gunner's split between their actives: the laser has the focus
+lens, which improves it from the first rank, and the feedback loop, whose first
+rank unlocks it; the spare gun has the hot swap, also unlocked by its first
+rank:
 
 | Path | Class | Builds on | Ranks | What it does |
 | --- | --- | --- | --- | --- |
@@ -283,6 +336,10 @@ unlock:
 | Bastion | Bulwark | Riot shield | 11 | Raising the shield bubbles the crewmates nearby; the bubble soaks up harm until it pops or fades |
 | Wide net | Hacker | Hack | 10 | A hack reaches further around the crosshair |
 | Deep freeze | Hacker | Blackout | 10 | A blackout freezes longer and burns the frozen guards |
+| Deadbolt | Hacker | Override | 10 | An override holds its blockade longer, 1.2 s a rank, up to 20 s |
+| Focus lens | Gunner | Laser | 10 | The laser fires longer, up to 5s, and kicks less, down to 40% |
+| Feedback loop | Gunner | Laser | 6 | Every guard the laser kills keeps it firing longer and takes time off its cooldown |
+| Hot swap | Gunner | Spare gun | 8 | The guns in the holster reload themselves, at 35% speed up to 120%, and one swapped out mid-reload picks up where it left off |
 
 Each path's panel shows what it does now and what the next rank brings, with
 the numbers that rank raises picked out in green.
@@ -343,7 +400,7 @@ for nobody.
 | Gunner | **Supply:** they and every crewmate, wherever they are, have a 30% chance for a shot not to use up ammo. **Ricochet:** a bullet that hits a guard has a 30% chance to bounce on into the 2 guards nearest it, for 60% of its damage | **Spare gun:** no Q, but carries a 4th gun. **Laser:** fires a beam for 3 s that cuts through every guard in its path until it reaches a wall, killing even the toughest in under a second (25 s cooldown). It kicks, so the beam shakes off your aim, you walk at under half speed and can't fire your guns while it's on, and guards hear it |
 | Engineer | **Overclock:** for every crewmate, the Engineer included, wherever they are: abilities and dashes recharge 35% sooner (the riot shield's charge too), shields start refilling 35% sooner after a hit and refill in 35% less time, and the crew's sentries fire 35% faster | **Sentry gun:** drops a gun that shoots guards for 20 s (25 s cooldown). Guards shoot back at it. Q next to it picks it back up, taking time off the cooldown for the time it had left |
 | Bulwark | **Rally:** they and every crewmate within reach deal 25% more damage. **Armour:** 80% more shield | **Riot shield:** raises or lowers a shield you carry in front of you, turning as you aim. No shot gets through, from either side, and you can't fire while holding it. It drains while up (10 s from full) and recharges while down (22 s from empty) |
-| Hacker | **Jamming:** guards and vault bosses within reach are jammed: 35% of a guard's shots go wide and its blows whiff, and 35% of a boss's hits whiff | **Hack:** Q brings up a small circle around your crosshair, and a left click turns every guard in it to the crew's side for good, so every hack adds to the guards fighting for you (30 s cooldown). Hacked guards stick with the pirate nearest them, fight whatever comes near the crew, vault bosses included, and follow the crew through the vault gate and down the lift to the next deck. An enraged guard stays enraged once hacked. Q again or a right click calls it off. **Blackout:** freezes every guard on the deck for 4 s, even ones arriving during it, cutting off whatever attack they were winding up (40 s cooldown) |
+| Hacker | **Jamming:** guards and vault bosses within reach are jammed: 35% of a guard's shots go wide and its blows whiff, and 35% of a boss's hits whiff | **Hack:** Q brings up a small circle around your crosshair, and a left click turns every guard in it to the crew's side for good, so every hack adds to the guards fighting for you (30 s cooldown). Hacked guards stick with the pirate nearest them, fight whatever comes near the crew, vault bosses included, and follow the crew through the vault gate and down the lift to the next deck. An enraged guard stays enraged once hacked. Q again or a right click calls it off. **Blackout:** freezes every guard on the deck for 4 s, even ones arriving during it, cutting off whatever attack they were winding up (40 s cooldown). **Override:** raises the [blockade](#fixtures) nearest your crosshair, if it's within 220 px of you, for 8 s without paying for it; its posts light up while it's the one Q would raise. One already up stays up for whichever is longer. With no blockade aimed at, nothing happens and it stays ready (30 s cooldown) |
 | Doctor | **Field medic:** slowly heals crewmates within reach. **Lifesteal:** they and every crewmate, wherever they are, have a 50% chance for a hit on a guard to heal them half the damage dealt (sentry shots don't count) | **Ward:** wards crewmates nearby and the Doctor against all harm for 4 s (28 s cooldown). **Leech mine:** plants a mine at your feet that arms in 0.8 s and goes off when a guard or awake vault boss comes close, blasting every guard it can see nearby for up to 110 damage (half that to a boss) and healing every pirate in the crew, wherever they are, 40% of the damage it dealt (lifesteal doesn't add to it) (14 s cooldown; up to 3 down at once, a 4th replaces the oldest) |
 
 ## Controls
@@ -380,7 +437,8 @@ cargo run --release -- headless --seed 1 --runs 20
 Options: `--seed N`, `--runs N`, `--crew 1-8`,
 `--class gunner|engineer|bulwark|hacker|doctor|mixed` (bots' class; mixed rotates),
 `--passive NAME` and `--active NAME` (e.g. `ricochet`, `riotshield`; for the bots whose class has it),
-`--skill PATH=RANK`, repeatable (e.g. `--skill reflect=6 --skill bastion=11`; for the bots whose class has the path), `--bot random|idle`,
+`--skill PATH=RANK`, repeatable (e.g. `--skill reflect=6 --skill bastion=11`; for the bots whose class has the path),
+`--gun NAME`, repeatable (e.g. `--gun annihilator --gun pulserifle`; every bot's guns, as many as its slots hold, bought or not), `--bot random|idle`,
 `--time SECS` (per-run limit), `--hz N` (steps per game second).
 
 ## Development

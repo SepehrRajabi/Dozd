@@ -36,6 +36,7 @@ use crate::abilities::{Active, LIFESTEAL_CHANCE, LIFESTEAL_SHARE, Passive, RICOC
 use crate::boss::Keeper;
 use crate::challenge::Rewards;
 use crate::combat::{CrewHit, Fade, FxKind, Health, Hurtbox, Knockback, Noise, Projectile, ProjectileLook, SentryShot, Shake, Team, fx, spawn_projectile};
+use crate::kiosk::{self, BLOCKADE_COLOR, Blockade};
 use crate::enemies::{ARC_CHARGE, ARC_RADIUS, EMPOWERED_COLOR, Enemy, WAR_CRY_POWER};
 use crate::guns::{GunKind, muzzle};
 use crate::hud::{self, HudSlot, Meter};
@@ -142,6 +143,10 @@ const BURN_PULSE: f32 = 0.25;
 const BLACKOUT_COOLDOWN: f32 = 40.0;
 const BLACKOUT_COLOR: Color = Color::srgb(0.55, 0.85, 1.0);
 pub const HACK_COLOR: Color = Color::srgb(0.45, 1.0, 0.55);
+/// Seconds a blockade an override raises holds; a deadbolt holds it longer
+/// (see `SkillRanks::override_life`).
+pub const OVERRIDE_LIFE: f32 = 8.0;
+const OVERRIDE_COOLDOWN: f32 = 30.0;
 /// How close guards must be to the Hacker to be jammed.
 pub const JAM_RADIUS: f32 = 72.0;
 /// Odds a jammed guard's attack misses: shots go wide, blows whiff.
@@ -332,6 +337,11 @@ impl Active {
                 life: BLACKOUT_LIFE,
                 color: BLACKOUT_COLOR,
             },
+            Self::Override => AbilityStats {
+                cooldown: OVERRIDE_COOLDOWN,
+                life: OVERRIDE_LIFE,
+                color: BLOCKADE_COLOR,
+            },
             Self::Ward => AbilityStats {
                 cooldown: WARD_COOLDOWN,
                 life: WARD_LIFE,
@@ -347,11 +357,14 @@ impl Active {
     }
 
     /// `stats`, for a pirate with `ranks` in their class's tree: a deep freeze
-    /// makes a blackout last longer.
+    /// makes a blackout last longer, and a focus lens a laser.
     pub fn stats_with(self, ranks: &SkillRanks) -> Option<AbilityStats> {
         let mut stats = self.stats()?;
-        if self == Self::Blackout {
-            stats.life = ranks.blackout().life;
+        match self {
+            Self::Blackout => stats.life = ranks.blackout().life,
+            Self::Laser => stats.life = ranks.laser().life,
+            Self::Override => stats.life = ranks.override_life(),
+            _ => {}
         }
         Some(stats)
     }
@@ -877,7 +890,9 @@ fn use_abilities(
     sentries: Query<(Entity, &Sentry, &Transform), Without<Player>>,
     riot_shields: Query<(Entity, &RiotShield)>,
     mines: Query<(Entity, &LeechMine, &PlantedAt)>,
+    lasers: Query<&Laser>,
     mut enemies: Query<(&mut Enemy, &Transform, &Health), Without<Player>>,
+    mut blockades: Query<(Entity, &mut Blockade, &Transform), Without<Player>>,
 ) {
     let dt = time.delta_secs();
     // Where Doctors raised a ward this frame; the crew around them is warded below.
@@ -979,7 +994,12 @@ fn use_abilities(
                 fx(&mut commands, FxKind::Burst, pos, 0.0, MEDIC_COLOR);
             }
             Active::Laser => {
-                let laser = Laser { owner: player.owner, left: LASER_LIFE, dir: aim.dir, length: 0.0, age: 0.0 };
+                // A feedback loop can keep a beam firing past its cooldown:
+                // one at a time.
+                if lasers.iter().any(|l| l.owner == player.owner) {
+                    continue;
+                }
+                let laser = Laser { owner: player.owner, left: stats.life, dir: aim.dir, length: 0.0, age: 0.0 };
                 let from = muzzle(pos, aim.dir);
                 fx(&mut commands, FxKind::Burst, from, 0.0, LASER_COLOR);
                 commands.spawn((Level, Replicated, laser, laser_transform(from, aim.dir)));
@@ -1037,6 +1057,21 @@ fn use_abilities(
                     fx(&mut commands, FxKind::Spark, aim.target, 0.0, HACK_COLOR.with_alpha(0.5));
                     continue;
                 }
+            }
+            Active::Override => {
+                // The blockade nearest the crosshair, in the Hacker's reach,
+                // raised for free, or kept up longer if it's up already.
+                let spots = blockades.iter().map(|(e, _, t)| (e, t.translation.truncate()));
+                let Some(target) = kiosk::override_target(pos, aim.target, spots) else {
+                    // Nothing to override: a fizzle, and the ability stays ready.
+                    fx(&mut commands, FxKind::Spark, aim.target, 0.0, BLOCKADE_COLOR.with_alpha(0.5));
+                    continue;
+                };
+                let Ok((entity, mut blockade, t)) = blockades.get_mut(target) else { continue };
+                let at = t.translation.truncate();
+                kiosk::raise(&mut commands, entity, &mut blockade, ranks.override_life());
+                fx(&mut commands, FxKind::Zap(at), pos, 0.0, BLOCKADE_COLOR);
+                fx(&mut commands, FxKind::Burst, at, 0.0, BLOCKADE_COLOR);
             }
             Active::Blackout => {
                 blackout.cast(player.owner, ranks.blackout());
@@ -1304,9 +1339,11 @@ fn laser_transform(from: Vec2, dir: Vec2) -> Transform {
     Transform::from_translation(from.extend(12.0)).with_rotation(Quat::from_rotation_z(dir.to_angle()))
 }
 
-/// Swings each laser with its Gunner's aim, shaken by its kick, and burns every
-/// guard in the beam, until its time runs out or its Gunner falls or leaves.
-#[allow(clippy::too_many_arguments)]
+/// Swings each laser with its Gunner's aim, shaken by its kick (steadied by a
+/// focus lens), and burns every guard in the beam, until its time runs out or
+/// its Gunner falls or leaves. With a feedback loop, every guard it kills
+/// keeps it firing longer and shortens its cooldown.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn fire_lasers(
     mut commands: Commands,
     time: Res<Time>,
@@ -1315,16 +1352,16 @@ fn fire_lasers(
     mut noise: ResMut<Noise>,
     mut alarm: ResMut<Alarm>,
     mut crew_hits: MessageWriter<CrewHit>,
-    players: Query<(&Player, &Health, &Transform, &Aim, &Boons, &Rewards)>,
+    mut players: Query<(&Player, &Health, &Transform, &Aim, &Boons, &Rewards, &SkillRanks, &mut Ability)>,
     mut lasers: Query<(Entity, &mut Laser, &mut Transform), Without<Player>>,
     mut enemies: Query<(&Transform, &mut Health, &Hurtbox, &mut Knockback, &Team), (Or<(With<Enemy>, With<Keeper>)>, Without<Player>, Without<Laser>)>,
 ) {
     let dt = time.delta_secs();
     for (entity, mut laser, mut transform) in &mut lasers {
-        let holder = players.iter().find(|(p, h, ..)| p.owner == laser.owner && can_act(p, h));
+        let holder = players.iter_mut().find(|(p, h, ..)| p.owner == laser.owner && can_act(p, h));
         laser.left -= dt;
         laser.age += dt;
-        let Some((_, _, holder, aim, boons, rewards)) = holder.filter(|_| laser.left > 0.0) else {
+        let Some((_, _, holder, aim, boons, rewards, ranks, mut ability)) = holder.filter(|_| laser.left > 0.0) else {
             fx(&mut commands, FxKind::Burst, transform.translation.truncate(), 0.0, LASER_COLOR);
             commands.entity(entity).despawn();
             continue;
@@ -1332,8 +1369,9 @@ fn fire_lasers(
 
         // The kick: a shudder that never settles, and worsens as it heats up.
         let t = laser.age;
-        let heat = 0.6 + 0.4 * t / LASER_LIFE;
-        let kick = LASER_KICK * heat * (0.55 * (t * 19.0).sin() + 0.3 * (t * 43.0 + 1.3).sin() + 0.15 * rng.signed());
+        let lens = ranks.laser();
+        let heat = 0.6 + 0.4 * (t / lens.life).min(1.0);
+        let kick = LASER_KICK * lens.kick * heat * (0.55 * (t * 19.0).sin() + 0.3 * (t * 43.0 + 1.3).sin() + 0.15 * rng.signed());
         let dir = Vec2::from_angle(aim.dir.to_angle() + kick);
         let pos = holder.translation.truncate();
         let from = muzzle(pos, aim.dir);
@@ -1355,7 +1393,14 @@ fn fire_lasers(
                 && let Some(dealt) = health.hurt_for(damage)
             {
                 knockback.0 += dir * 400.0 * dt;
-                crew_hits.write(CrewHit { owner: laser.owner, dealt, killed: health.is_dead(), drains: true });
+                let killed = health.is_dead();
+                crew_hits.write(CrewHit { owner: laser.owner, dealt, killed, drains: true });
+                if killed && let Some(feedback) = ranks.feedback() {
+                    laser.left += feedback.extend;
+                    ability.active += feedback.extend;
+                    ability.cooldown = (ability.cooldown - feedback.refund).max(0.0);
+                    fx(&mut commands, FxKind::Burst, at, 0.0, LASER_COLOR);
+                }
             }
         }
         // As loud as any gun, the whole time it fires.
@@ -2718,5 +2763,177 @@ mod tests {
         assert!(crew.app.world().resource::<HitsSeen>().0.is_empty());
         assert_eq!(crew.app.world().resource::<BlackoutSparks>().0, 0);
         assert!(crew.app.world().get::<Enemy>(station).unwrap().look().stunned, "frozen all the same");
+    }
+
+    /// A Gunner with a laser on Q and `ranks` in the lead.
+    fn laser_crew(ranks: SkillRanks) -> Crew {
+        Crew::with(Loadout { active: Some(Active::Laser), skills: ranks, ..Loadout::new(PirateClass::Gunner) })
+    }
+
+    impl Crew {
+        /// The lead's laser, if it's firing.
+        fn laser(&mut self) -> Option<Laser> {
+            let mut lasers = self.app.world_mut().query::<&Laser>();
+            lasers.iter(self.app.world()).next().cloned()
+        }
+
+        /// Fires the laser along +x and runs until `guard` dies, or the beam
+        /// runs out. Returns whether it died.
+        fn burn(&mut self, guard: Entity) -> bool {
+            self.press_q(self.at + Vec2::X * 100.0);
+            while self.laser().is_some() {
+                if self.app.world().get::<Health>(guard).is_none_or(Health::is_dead) {
+                    return true;
+                }
+                self.run(1);
+            }
+            false
+        }
+    }
+
+    #[test]
+    fn a_focus_lens_fires_the_laser_longer() {
+        let ranks = SkillRanks::default().with(SkillPath::FocusLens, 10);
+        let life = ranks.laser().life;
+        assert!(life > LASER_LIFE);
+        let mut crew = laser_crew(ranks);
+        crew.press_q(crew.at + Vec2::X * 100.0);
+        assert!((crew.ability().active - life).abs() < 2.0 * DT, "the HUD shows its whole time");
+        crew.run(((LASER_LIFE + 0.5) / DT) as usize);
+        assert!(crew.laser().is_some(), "past where a plain laser stops");
+        crew.run(((life - LASER_LIFE) / DT) as usize);
+        assert!(crew.laser().is_none(), "over");
+    }
+
+    #[test]
+    fn a_feedback_loop_kill_keeps_the_beam_firing_and_cuts_the_cooldown() {
+        let ranks = SkillRanks::default().with(SkillPath::Feedback, 6);
+        let feedback = ranks.feedback().unwrap();
+        let mut crew = laser_crew(ranks);
+        let at = crew.at;
+        let guard = crew.guard(EnemyKind::SentryDrone, at + Vec2::X * 30.0);
+        crew.app.world_mut().get_mut::<Enemy>(guard).unwrap().stun(1000.0);
+        assert!(crew.burn(guard), "the beam kills it");
+        let laser = crew.laser().expect("still firing");
+        let total = laser.left + laser.age;
+        assert!((total - (LASER_LIFE + feedback.extend)).abs() < 2.0 * DT, "fires {total}s in all");
+        let ability = crew.ability().clone();
+        assert!((ability.active - laser.left).abs() < 2.0 * DT, "the HUD keeps up");
+        let expected = LASER_COOLDOWN - laser.age - feedback.refund;
+        assert!((ability.cooldown - expected).abs() < 3.0 * DT, "cooldown {} expected {expected}", ability.cooldown);
+
+        // Cooled down while still firing, Q waits for the beam to end.
+        crew.ability().cooldown = 0.0;
+        crew.press_q(at + Vec2::X * 100.0);
+        let mut lasers = crew.app.world_mut().query::<&Laser>();
+        assert_eq!(lasers.iter(crew.app.world()).count(), 1, "one beam at a time");
+        assert_eq!(crew.ability().cooldown, 0.0, "and Q stays ready");
+    }
+
+    #[test]
+    fn a_plain_laser_kill_gives_nothing_back() {
+        let mut crew = laser_crew(SkillRanks::default());
+        let at = crew.at;
+        let guard = crew.guard(EnemyKind::SentryDrone, at + Vec2::X * 30.0);
+        crew.app.world_mut().get_mut::<Enemy>(guard).unwrap().stun(1000.0);
+        assert!(crew.burn(guard));
+        let laser = crew.laser().expect("still firing");
+        assert!((laser.left + laser.age - LASER_LIFE).abs() < 2.0 * DT);
+        let ability = crew.ability().clone();
+        assert!((ability.cooldown - (LASER_COOLDOWN - laser.age)).abs() < 3.0 * DT);
+    }
+
+    impl Crew {
+        /// A blockade, down, across a doorway centred on `at`.
+        fn blockade(&mut self, at: Vec2) -> Entity {
+            let mut query = self.app.world_mut().query_filtered::<Entity, With<Blockade>>();
+            let before: Vec<Entity> = query.iter(self.app.world()).collect();
+            kiosk::spawn_blockade(&mut self.app.world_mut().commands(), at, false, 0);
+            self.app.world_mut().flush();
+            query.iter(self.app.world()).find(|e| !before.contains(e)).expect("just spawned")
+        }
+
+        fn up(&self, blockade: Entity) -> u32 {
+            self.app.world().get::<Blockade>(blockade).unwrap().up
+        }
+
+        fn credits(&self) -> u32 {
+            self.app.world().get::<Player>(self.lead).unwrap().credits
+        }
+    }
+
+    /// A Hacker with `ranks` and an override on Q, and every blockade on the
+    /// deck taken away.
+    fn override_crew(ranks: SkillRanks) -> Crew {
+        let mut crew = Crew::hacker(Active::Override, ranks);
+        let mut blockades = crew.app.world_mut().query_filtered::<Entity, With<Blockade>>();
+        for entity in blockades.iter(crew.app.world()).collect::<Vec<_>>() {
+            crew.app.world_mut().despawn(entity);
+        }
+        crew.app.update();
+        crew
+    }
+
+    #[test]
+    fn an_override_raises_the_blockade_aimed_at_for_free() {
+        let mut crew = override_crew(SkillRanks::default());
+        let at = crew.at;
+        let aimed = crew.blockade(at + Vec2::X * 100.0);
+        let beside = crew.blockade(at + Vec2::new(100.0, 70.0));
+        let credits = crew.credits();
+        crew.press_q(at + Vec2::new(100.0, 10.0));
+        assert_eq!(crew.up(aimed), OVERRIDE_LIFE.ceil() as u32);
+        assert_eq!(crew.up(beside), 0, "only the one aimed at");
+        assert_eq!(crew.credits(), credits, "free");
+        let ability = crew.ability().clone();
+        assert_eq!((ability.cooldown, ability.active), (OVERRIDE_COOLDOWN, OVERRIDE_LIFE));
+        crew.run(((OVERRIDE_LIFE + 0.1) / DT) as usize);
+        assert_eq!(crew.up(aimed), 0, "dropped in its time");
+    }
+
+    #[test]
+    fn a_deadbolt_holds_an_overridden_blockade_longer() {
+        let ranks = SkillRanks::default().with(SkillPath::Deadbolt, 10);
+        let life = ranks.override_life();
+        assert!(life > OVERRIDE_LIFE + 1.0);
+        let mut crew = override_crew(ranks);
+        let at = crew.at;
+        let blockade = crew.blockade(at + Vec2::X * 100.0);
+        crew.press_q(at + Vec2::X * 100.0);
+        assert_eq!(crew.up(blockade), life.ceil() as u32);
+        assert_eq!(crew.ability().active, life, "the HUD shows its whole time");
+        crew.run(((OVERRIDE_LIFE + 0.5) / DT) as usize);
+        assert!(crew.up(blockade) > 0, "past where a plain override drops");
+    }
+
+    #[test]
+    fn an_override_with_nothing_aimed_at_fizzles_and_stays_ready() {
+        let mut crew = override_crew(SkillRanks::default());
+        let at = crew.at;
+        let near = crew.blockade(at + Vec2::X * 100.0);
+        let far = crew.blockade(at - Vec2::X * (kiosk::OVERRIDE_RANGE + 20.0));
+        // Wide of the near one.
+        crew.press_q(at + Vec2::new(100.0, kiosk::OVERRIDE_AIM + 10.0));
+        // Right on the far one, out of the Hacker's reach.
+        crew.press_q(at - Vec2::X * (kiosk::OVERRIDE_RANGE + 20.0));
+        assert_eq!((crew.up(near), crew.up(far)), (0, 0));
+        let ability = crew.ability().clone();
+        assert_eq!((ability.cooldown, ability.active), (0.0, 0.0), "still ready");
+    }
+
+    #[test]
+    fn an_override_on_a_raised_blockade_keeps_it_up_longer() {
+        let mut crew = override_crew(SkillRanks::default());
+        let at = crew.at;
+        let blockade = crew.blockade(at + Vec2::X * 100.0);
+        crew.press_q(at + Vec2::X * 100.0);
+        crew.run((4.0 / DT) as usize);
+        assert_eq!(crew.up(blockade), OVERRIDE_LIFE.ceil() as u32 - 4);
+        crew.ability().cooldown = 0.0;
+        crew.press_q(at + Vec2::X * 100.0);
+        assert_eq!(crew.up(blockade), OVERRIDE_LIFE.ceil() as u32, "topped back up");
+        assert_eq!(crew.ability().cooldown, OVERRIDE_COOLDOWN, "and spent");
+        crew.run(((OVERRIDE_LIFE - 0.5) / DT) as usize);
+        assert!(crew.up(blockade) > 0, "from the second override");
     }
 }

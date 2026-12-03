@@ -24,6 +24,7 @@ use crate::class::{Loadout, Loadouts, PirateClass};
 use crate::combat::{CrewHit, Health, Team};
 use crate::deckgen::{COLS, ROWS};
 use crate::enemies::{AiState, Enemy, EnemyLook};
+use crate::guns::GunKind;
 use crate::mission::{Alarm, Fate, Settlement};
 use crate::net::{HOST_ID, NetMode, PlayerInput, StartSession};
 use crate::player::{Controls, CrewSize, PirateStatus, Player};
@@ -33,7 +34,7 @@ use crate::vault::{VAULT_REACH, Vault};
 use crate::{GamePlugins, GameState, Rng};
 
 const USAGE: &str = "usage: dozd headless [--seed N] [--runs N] [--crew 1-8] [--class gunner|engineer|bulwark|hacker|doctor|mixed] \
-                      [--passive NAME] [--active NAME] [--skill PATH=RANK]... [--bot random|idle] [--boss hands|stalker|brute|prism|mixed] [--time SECS] [--hz N] [--csv] [--quiet] [--trace]";
+                      [--passive NAME] [--active NAME] [--skill PATH=RANK]... [--gun NAME]... [--bot random|idle] [--boss hands|stalker|brute|prism|mixed] [--time SECS] [--hz N] [--csv] [--quiet] [--trace]";
 // Column docs: tools/README.md. Keep these headers in sync with that table.
 const CSV_HEADER: &str = "class,run,seed,ending,extracted,left_early,dead,still_in,deck,decks,credits,payout,\
                           pool,bonus,bars_silver,bars_gold,bars_platinum,kills,alarm,seconds,pirates,\
@@ -130,6 +131,10 @@ pub struct Config {
     /// Skill ranks for the bots whose class has those paths, e.g. from
     /// `--skill reflect=6`; nobody has any otherwise.
     pub skills: SkillRanks,
+    /// Every bot's guns, e.g. from `--gun annihilator --gun pulserifle`, as
+    /// many as its slots hold; empty keeps each class's defaults. Headless
+    /// keeps no progress, so any gun can be carried, bought or not.
+    pub guns: Vec<GunKind>,
     pub bot: BotKind,
     /// Every deck's vault guardian; `None` lets the kinds take turns as usual.
     pub boss: Option<KeeperKind>,
@@ -158,6 +163,7 @@ impl Config {
             passive: None,
             active: None,
             skills: SkillRanks::default(),
+            guns: Vec::new(),
             bot: BotKind::Random,
             boss: None,
             time_limit: 600.0,
@@ -205,6 +211,14 @@ impl Config {
                     let rank: u8 = rank.parse().ok().filter(|&r| r <= path.max_rank()).ok_or_else(|| bad(raw))?;
                     config.skills.set(path, rank);
                 }
+                "--gun" => {
+                    let raw = value()?;
+                    let gun = GunKind::ALL.into_iter().find(|g| format!("{g:?}").eq_ignore_ascii_case(raw.trim()));
+                    let gun = gun.ok_or_else(|| bad(raw))?;
+                    if !config.guns.contains(&gun) {
+                        config.guns.push(gun);
+                    }
+                }
                 "--bot" => {
                     let raw = value()?;
                     config.bot = match raw.as_str() {
@@ -244,8 +258,8 @@ impl Config {
         self.seed.wrapping_add(run)
     }
 
-    /// Bot `i`'s class and guns (its class's default loadout), with the
-    /// abilities asked for where its class has them.
+    /// Bot `i`'s class and guns (its class's default loadout, or those asked
+    /// for), with the abilities asked for where its class has them.
     fn loadouts(&self) -> Loadouts {
         let class = |i: usize| self.class.unwrap_or(PirateClass::ALL[i % PirateClass::ALL.len()]);
         let loadout = |i: usize| {
@@ -257,6 +271,10 @@ impl Config {
                 loadout.set_active(active);
             }
             loadout.skills = self.skills.clone().sanitized(loadout.class);
+            if !self.guns.is_empty() {
+                loadout.guns = self.guns.clone();
+                loadout.guns.truncate(loadout.slots());
+            }
             loadout
         };
         Loadouts((0..self.crew as usize).map(|i| (HOST_ID + i as u64, loadout(i))).collect())
@@ -1164,4 +1182,35 @@ fn next_run(
         }
     }
     exit.write(AppExit::Success);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[String]) -> Result<Config, String> {
+        Config::from_args(args)
+    }
+
+    fn args(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn gun_options_replace_every_bots_guns() {
+        let picked = [GunKind::Annihilator, GunKind::PulseRifle];
+        let config = parse(&args(&["--crew", "2", "--class", "gunner", "--gun", "Annihilator", "--gun", "pulserifle", "--gun", "annihilator"])).unwrap();
+        assert_eq!(config.guns, picked, "case-insensitive, no repeats");
+        for loadout in config.loadouts().0.values() {
+            assert_eq!(loadout.guns, picked);
+        }
+        // No more than a bot's slots hold.
+        let every: Vec<String> = GunKind::ALL.iter().flat_map(|g| ["--gun".to_string(), format!("{g:?}")]).collect();
+        for loadout in parse(&every).unwrap().loadouts().0.values() {
+            assert_eq!(loadout.guns.len(), loadout.slots());
+        }
+        assert!(parse(&args(&["--gun", "peashooter"])).is_err());
+        let plain = parse(&[]).unwrap().loadouts();
+        assert_eq!(plain.0[&HOST_ID].guns, Loadout::new(PirateClass::ALL[0]).guns, "class defaults without --gun");
+    }
 }
