@@ -35,6 +35,12 @@ const TRAIL_INTERVAL: f32 = 0.025;
 const HITBOX_HALF: Vec2 = Vec2::new(5.0, 3.0);
 /// The hitbox sits at the pirate's feet, not the sprite centre.
 const FEET_OFFSET: Vec2 = Vec2::new(0.0, -5.0);
+
+/// The box a pirate standing at `pos` moves with: at their feet, not the
+/// sprite centre.
+pub fn hitbox(pos: Vec2) -> Rect {
+    Rect::from_center_half_size(pos + FEET_OFFSET, HITBOX_HALF)
+}
 /// Where pirates who aren't on the current deck, or have extracted, are parked,
 /// far off the map.
 pub const OFF_DECK: Vec2 = Vec2::new(-100_000.0, 0.0);

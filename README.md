@@ -97,11 +97,42 @@ sends a wave straight away, and every bar after raises the alarm a little.
 
 The lift down only goes once the whole crew still in the heist is aboard.
 
+### Guards
+
+| Guard | Health | Speed | Decks | What it does |
+| --- | --- | --- | --- | --- |
+| Sentry Drone | 35 | 55 | All | Hovers at mid range, strafing, and fires three-round bursts |
+| Stalker | 70 | 62 | All | Fast alien: winds up, then lunges. Sidestep it |
+| Warden | 200 | 26 | All | Slow armoured guard: holds its ground and fires wide spreads |
+| Brute | 300 | 20 | All | Plods after you and punches hard up close |
+| Herald | 90 | 40 | All | Rallies on sight: a war cry that empowers guards nearby for good, or alone, a frenzy |
+| Conductor | 130 | 32 | All | Wades in inside a field of small, constant jolts |
+| Tank | 600 | 14 | 2 and 3 | Keeps its distance and shells you with grenades and mines |
+
+The **Tank** is a treaded artillery guard, the toughest and slowest of them,
+and too heavy to knock back. It closes in on a pirate further off than 140 px
+and backs slowly away from one nearer than 60 px, and from up to 190 px away
+it stops, winds up for 0.7 s, and lobs a volley every 4 s or so, taking turns:
+
+- **Grenades:** two, scattered around where you stood. Each sits ticking
+  for 2 s, then blows up everything within 40 px (35 damage at the middle,
+  halving toward the edge).
+- **A mine:** one, right where you stood. It ticks for 4 s, then blows up
+  everything within 36 px (45 damage at the middle), but 0.6 s after landing
+  it arms, and stepping within 16 px of it sets it off at once.
+
+A landed charge shows a faint ring as wide as its blast, which brightens over
+its last second, and its light blinks faster as its fuse runs down; an armed
+mine also shows the small ring that sets it off. A Tank a Hacker turns lobs
+its charges at the guards instead, in green. Tanks turn up from the second deck
+on, rarer than Brutes, and now and then with the reinforcements once the alarm
+is up.
+
 ### Fixtures
 
-Three kinds of fixture stand around each deck, never in or at the vault room,
+Four kinds of fixture stand around each deck, never in or at the vault room,
 and vending machines and anti-matter containers never in the room you arrive
-in either. All three are paid for out of the haul you're carrying, so
+in either. All four are paid for out of the haul you're carrying, so
 everything you spend is gone from what you take home.
 
 - **Vending machines:** one per deck, two on the last. Each holds every perk,
@@ -148,6 +179,21 @@ everything you spend is gone from what you take home.
     weren't there, so a guard held back can still shoot through it.
   - E does nothing at a blockade that's already up.
   - A Hacker's override raises one for free (see [Pirates](#pirates)).
+
+- **Acid sprayers:** one on the first deck, one more on each deck below, each
+  in a doorway of its own like a blockade, with a nozzle under a tank of acid
+  on the wall at either end. Press E beside one to start it for 450 cr
+  (675 cr on deck 2, 900 cr on deck 3).
+  - Green acid sprays across the doorway and a little way out of it on
+    either side for 10 s, with the seconds left beside it, and sputters over
+    its last 2.
+  - It stops no one. Everyone in the spray burns, guards and pirates alike:
+    40 damage a second, and 15 more each time someone steps into it, so even
+    a dash through costs something.
+  - Guards, hacked ones included, march straight through and take it. The
+    crew, on either side, has to take it too to get past, or wait it out.
+  - E does nothing at a sprayer that's already running.
+  - A Hacker's override starts one for free, too.
 
 If loot is in reach as well, E takes the loot first; otherwise it uses the
 nearest fixture.
@@ -336,7 +382,7 @@ rank:
 | Bastion | Bulwark | Riot shield | 11 | Raising the shield bubbles the crewmates nearby; the bubble soaks up harm until it pops or fades |
 | Wide net | Hacker | Hack | 10 | A hack reaches further around the crosshair |
 | Deep freeze | Hacker | Blackout | 10 | A blackout freezes longer and burns the frozen guards |
-| Deadbolt | Hacker | Override | 10 | An override holds its blockade longer, 1.2 s a rank, up to 20 s |
+| Deadbolt | Hacker | Override | 10 | An override holds its blockade or acid sprayer longer, 1.2 s a rank, up to 20 s |
 | Focus lens | Gunner | Laser | 10 | The laser fires longer, up to 5s, and kicks less, down to 40% |
 | Feedback loop | Gunner | Laser | 6 | Every guard the laser kills keeps it firing longer and takes time off its cooldown |
 | Hot swap | Gunner | Spare gun | 8 | The guns in the holster reload themselves, at 35% speed up to 120%, and one swapped out mid-reload picks up where it left off |
@@ -400,7 +446,7 @@ for nobody.
 | Gunner | **Supply:** they and every crewmate, wherever they are, have a 30% chance for a shot not to use up ammo. **Ricochet:** a bullet that hits a guard has a 30% chance to bounce on into the 2 guards nearest it, for 60% of its damage | **Spare gun:** no Q, but carries a 4th gun. **Laser:** fires a beam for 3 s that cuts through every guard in its path until it reaches a wall, killing even the toughest in under a second (25 s cooldown). It kicks, so the beam shakes off your aim, you walk at under half speed and can't fire your guns while it's on, and guards hear it |
 | Engineer | **Overclock:** for every crewmate, the Engineer included, wherever they are: abilities and dashes recharge 35% sooner (the riot shield's charge too), shields start refilling 35% sooner after a hit and refill in 35% less time, and the crew's sentries fire 35% faster | **Sentry gun:** drops a gun that shoots guards for 20 s (25 s cooldown). Guards shoot back at it. Q next to it picks it back up, taking time off the cooldown for the time it had left |
 | Bulwark | **Rally:** they and every crewmate within reach deal 25% more damage. **Armour:** 80% more shield | **Riot shield:** raises or lowers a shield you carry in front of you, turning as you aim. No shot gets through, from either side, and you can't fire while holding it. It drains while up (10 s from full) and recharges while down (22 s from empty) |
-| Hacker | **Jamming:** guards and vault bosses within reach are jammed: 35% of a guard's shots go wide and its blows whiff, and 35% of a boss's hits whiff | **Hack:** Q brings up a small circle around your crosshair, and a left click turns every guard in it to the crew's side for good, so every hack adds to the guards fighting for you (30 s cooldown). Hacked guards stick with the pirate nearest them, fight whatever comes near the crew, vault bosses included, and follow the crew through the vault gate and down the lift to the next deck. An enraged guard stays enraged once hacked. Q again or a right click calls it off. **Blackout:** freezes every guard on the deck for 4 s, even ones arriving during it, cutting off whatever attack they were winding up (40 s cooldown). **Override:** raises the [blockade](#fixtures) nearest your crosshair, if it's within 220 px of you, for 8 s without paying for it; its posts light up while it's the one Q would raise. One already up stays up for whichever is longer. With no blockade aimed at, nothing happens and it stays ready (30 s cooldown) |
+| Hacker | **Jamming:** guards and vault bosses within reach are jammed: 35% of a guard's shots go wide and its blows whiff, and 35% of a boss's hits whiff | **Hack:** Q brings up a small circle around your crosshair, and a left click turns every guard it touches to the crew's side for good (it lights up while your crosshair is within 140 px and in your sight, and only then goes off; walls only shield guards cut off from both you and its middle), so every hack adds to the guards fighting for you (30 s cooldown). Hacked guards stick with the pirate nearest them, fight whatever comes near the crew, vault bosses included, and follow the crew through the vault gate and down the lift to the next deck. An enraged guard stays enraged once hacked. Q again or a right click calls it off. **Blackout:** freezes every guard on the deck for 4 s, even ones arriving during it, cutting off whatever attack they were winding up (40 s cooldown). **Override:** raises the [blockade](#fixtures) or starts the [acid sprayer](#fixtures) nearest your crosshair, whichever kind it is, if it's within 220 px of you, for 8 s without paying for it; its posts light up while it's the one Q would start. One already running stays on for whichever is longer. With no blocker aimed at, nothing happens and it stays ready (30 s cooldown) |
 | Doctor | **Field medic:** slowly heals crewmates within reach. **Lifesteal:** they and every crewmate, wherever they are, have a 50% chance for a hit on a guard to heal them half the damage dealt (sentry shots don't count) | **Ward:** wards crewmates nearby and the Doctor against all harm for 4 s (28 s cooldown). **Leech mine:** plants a mine at your feet that arms in 0.8 s and goes off when a guard or awake vault boss comes close, blasting every guard it can see nearby for up to 110 damage (half that to a boss) and healing every pirate in the crew, wherever they are, 40% of the damage it dealt (lifesteal doesn't add to it) (14 s cooldown; up to 3 down at once, a 4th replaces the oldest) |
 
 ## Controls

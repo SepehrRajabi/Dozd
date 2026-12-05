@@ -1034,17 +1034,18 @@ fn use_abilities(
                 fx(&mut commands, FxKind::Burst, spot, 0.0, SENTRY_COLOR);
             }
             Active::Hack => {
-                // Every guard around the crosshair, as far as their wide net
-                // reaches, that the Hacker can reach and see.
+                // Every guard the circle round the crosshair touches, as far
+                // as their wide net reaches (see `hack_catches`), if the
+                // crosshair is in the Hacker's reach at all.
                 let radius = ranks.hack_radius();
                 let mut hacked = 0;
+                let in_reach = hack_in_reach(&grid, pos, aim.target);
                 for (mut enemy, t, h) in &mut enemies {
                     let at = t.translation.truncate();
-                    let reached = !enemy.is_hacked()
+                    let reached = in_reach
+                        && !enemy.is_hacked()
                         && !h.is_dead()
-                        && at.distance(pos) <= HACK_RANGE
-                        && at.distance(aim.target) <= radius
-                        && grid.line_of_sight(pos, at);
+                        && hack_catches(&grid, pos, aim.target, radius, at, enemy.kind().hurtbox());
                     if reached {
                         enemy.hack();
                         fx(&mut commands, FxKind::Zap(at), pos, 0.0, HACK_COLOR);
@@ -1060,7 +1061,8 @@ fn use_abilities(
             }
             Active::Override => {
                 // The blockade nearest the crosshair, in the Hacker's reach,
-                // raised for free, or kept up longer if it's up already.
+                // raised (or the acid sprayer started) for free, or kept up
+                // longer if it's up already.
                 let spots = blockades.iter().map(|(e, _, t)| (e, t.translation.truncate()));
                 let Some(target) = kiosk::override_target(pos, aim.target, spots) else {
                     // Nothing to override: a fizzle, and the ability stays ready.
@@ -1069,9 +1071,9 @@ fn use_abilities(
                 };
                 let Ok((entity, mut blockade, t)) = blockades.get_mut(target) else { continue };
                 let at = t.translation.truncate();
-                kiosk::raise(&mut commands, entity, &mut blockade, ranks.override_life());
-                fx(&mut commands, FxKind::Zap(at), pos, 0.0, BLOCKADE_COLOR);
-                fx(&mut commands, FxKind::Burst, at, 0.0, BLOCKADE_COLOR);
+                kiosk::raise(&mut commands, entity, &mut blockade, ranks.override_life(), player.owner);
+                fx(&mut commands, FxKind::Zap(at), pos, 0.0, blockade.color());
+                fx(&mut commands, FxKind::Burst, at, 0.0, blockade.color());
             }
             Active::Blackout => {
                 blackout.cast(player.owner, ranks.blackout());
@@ -1727,6 +1729,22 @@ fn draw_lasers(
     }
 }
 
+/// Whether a Hacker at `from` can set a hack off round a crosshair at `aim`:
+/// it's within `HACK_RANGE` of them, and in their sight. The reticle lights up
+/// on exactly these terms, so a lit circle always goes off.
+pub fn hack_in_reach(grid: &RoomGrid, from: Vec2, aim: Vec2) -> bool {
+    from.distance(aim) <= HACK_RANGE && grid.line_of_sight(from, aim)
+}
+
+/// Whether a hack `radius` round `aim`, set off by a Hacker at `from`, takes a
+/// guard at `at` with `hurtbox`: any of it inside the circle, as the circle is
+/// drawn, however far that is from the Hacker. Only a wall between it and both
+/// the circle's middle and the Hacker shields it, so a circle reaching over a
+/// wall into the next room doesn't take the guards there.
+pub fn hack_catches(grid: &RoomGrid, from: Vec2, aim: Vec2, radius: f32, at: Vec2, hurtbox: f32) -> bool {
+    at.distance(aim) <= radius + hurtbox && (grid.line_of_sight(aim, at) || grid.line_of_sight(from, at))
+}
+
 fn spawn_hack_reticle(mut commands: Commands, assets: Res<AssetServer>) {
     commands.spawn((
         HackReticle::default(),
@@ -1739,14 +1757,16 @@ fn spawn_hack_reticle(mut commands: Commands, assets: Res<AssetServer>) {
 
 /// Rings a Hacker's crosshair while they're aiming a hack (after Q, until
 /// they click), as far round it as their hack reaches (a wide net's included,
-/// from their replicated ranks), brighter when the crosshair is within reach,
-/// then flashes it out where the hack went off.
+/// from their replicated ranks), brighter when the crosshair is within reach
+/// (`hack_in_reach`, as the host judges it), then flashes it out where the
+/// hack went off.
 #[allow(clippy::type_complexity)]
 fn draw_hack_reticle(
     time: Res<Time>,
     state: Res<State<GameState>>,
     local_aim: Res<LocalAim>,
     aiming: Res<HackAiming>,
+    grid: Option<Res<RoomGrid>>,
     player: Option<Single<(&Transform, Option<&SkillRanks>), (With<LocalPlayer>, With<Player>)>>,
     mut reticle: Single<(&mut HackReticle, &mut Visibility, &mut Sprite, &mut Transform), Without<Player>>,
     mut was_aiming: Local<bool>,
@@ -1755,7 +1775,7 @@ fn draw_hack_reticle(
     let playing = *state.get() == GameState::Playing;
     let player = player.map(|p| (p.0.translation.truncate(), p.1.map_or(HACK_RADIUS, SkillRanks::hack_radius)));
     let radius = player.map_or(HACK_RADIUS, |(_, radius)| radius);
-    let in_reach = player.is_some_and(|(at, _)| at.distance(local_aim.target) <= HACK_RANGE + radius);
+    let in_reach = player.zip(grid).is_some_and(|((at, _), grid)| hack_in_reach(&grid, at, local_aim.target));
     let peak = if in_reach { 0.42 } else { 0.12 };
     if aiming.0 {
         let pulse = 0.03 * (time.elapsed_secs() * 4.0).sin();
@@ -2035,6 +2055,7 @@ mod tests {
     use crate::deckgen::{COLS, ROWS};
     use crate::enemies::{EnemyKind, EnemyLook, spawn_enemy, spawn_summoned};
     use crate::net::{HOST_ID, NetMode, PlayerInput, StartSession};
+    use crate::kiosk::BlockadeKind;
     use crate::skills::SkillPath;
     use crate::player::{CrewSize, DASH_COOLDOWN, Dash};
     use crate::room::{Heist, NextSeed, TILE};
@@ -2632,20 +2653,90 @@ mod tests {
 
     #[test]
     fn a_wide_net_hacks_guards_further_from_the_crosshair() {
-        // 45 from the crosshair: past the hack's own reach, inside a full wide net's.
+        // 55 from the crosshair: past a plain hack's reach even counting the
+        // Warden's hurtbox, inside a full wide net's.
         let hack_from = |ranks: SkillRanks| {
             let mut crew = Crew::hacker(Active::Hack, ranks);
             let at = crew.at;
-            let guard = crew.guard(EnemyKind::Warden, at + Vec2::X * 50.0);
+            let guard = crew.guard(EnemyKind::Warden, at + Vec2::X * 60.0);
             crew.app.world_mut().get_mut::<Enemy>(guard).unwrap().stun(1000.0);
             crew.press_q(at + Vec2::X * 5.0);
             crew.app.world().get::<Enemy>(guard).unwrap().is_hacked()
         };
-        const { assert!(45.0 > HACK_RADIUS) };
+        const { assert!(55.0 > HACK_RADIUS + 7.5) };
         assert!(!hack_from(SkillRanks::default()), "out of a plain hack's reach");
         let wide = SkillRanks::default().with(SkillPath::WideNet, 10);
-        assert!(wide.hack_radius() > 45.0);
+        assert!(wide.hack_radius() > 55.0);
         assert!(hack_from(wide), "caught in the wide net");
+    }
+
+    /// A Hacker with a full wide net at the far end of the run of clear floor,
+    /// and guards, stunned so they stay put, at each of `spots` along it.
+    fn hacker_among(spots: &[f32]) -> (Crew, Vec<Entity>) {
+        let mut crew = Crew::hacker(Active::Hack, SkillRanks::default().with(SkillPath::WideNet, 10));
+        let at = crew.at;
+        crew.put(crew.lead, at - Vec2::X * 80.0);
+        let guards = spots
+            .iter()
+            .map(|&x| {
+                let guard = crew.guard(EnemyKind::Warden, at + Vec2::X * x);
+                crew.app.world_mut().get_mut::<Enemy>(guard).unwrap().stun(1000.0);
+                guard
+            })
+            .collect();
+        (crew, guards)
+    }
+
+    #[test]
+    fn a_hack_takes_every_guard_the_circle_touches() {
+        let radius = SkillRanks::default().with(SkillPath::WideNet, 10).hack_radius();
+        let hurtbox = EnemyKind::Warden.hurtbox();
+        // The crosshair 130 from the Hacker, in reach. One guard 160 from the
+        // Hacker, past where a hack used to stop; one at the circle's middle;
+        // one whose middle is just outside the circle but whose body is in it.
+        let edge = 50.0 - (radius + hurtbox - 1.0);
+        let (mut crew, guards) = hacker_among(&[80.0, 50.0, edge]);
+        let at = crew.at;
+        assert!(edge.abs() < 80.0, "on the clear floor");
+        crew.press_q(at + Vec2::X * 50.0);
+        for (guard, what) in guards.iter().zip(["far from the Hacker", "in the middle", "at the edge"]) {
+            assert!(crew.app.world().get::<Enemy>(*guard).unwrap().is_hacked(), "{what}");
+        }
+        assert!(crew.ability().cooldown > 0.0, "spent");
+    }
+
+    #[test]
+    fn a_hack_out_of_reach_takes_nobody_and_stays_ready() {
+        // The crosshair 155 from the Hacker: the circle reaches back over
+        // guards in range, but a hack only goes off where its circle lights up.
+        let (mut crew, guards) = hacker_among(&[0.0, 70.0]);
+        let at = crew.at;
+        assert!(!hack_in_reach(crew.app.world().resource::<RoomGrid>(), at - Vec2::X * 80.0, at + Vec2::X * 75.0));
+        crew.press_q(at + Vec2::X * 75.0);
+        for guard in guards {
+            assert!(!crew.app.world().get::<Enemy>(guard).unwrap().is_hacked());
+        }
+        assert_eq!(crew.ability().cooldown, 0.0, "a fizzle stays ready");
+    }
+
+    #[test]
+    fn a_hack_never_reaches_through_a_wall_into_the_next_room() {
+        let crew = Crew::hacker(Active::Hack, SkillRanks::default());
+        let grid = crew.app.world().resource::<RoomGrid>();
+        // Two open tiles close together, with a wall between them.
+        let open: Vec<Vec2> = (0..ROWS)
+            .flat_map(|row| (0..COLS).map(move |col| (col, row)))
+            .map(|(col, row)| grid.tile_center(col, row))
+            .filter(|p| !grid.collides(*p, Vec2::splat(6.0)))
+            .collect();
+        let (a, b) = open
+            .iter()
+            .flat_map(|a| open.iter().map(move |b| (*a, *b)))
+            .find(|(a, b)| a.distance(*b) <= 40.0 && !grid.line_of_sight(*a, *b))
+            .expect("a wall on the deck");
+        assert!(!hack_catches(grid, a, a, 100.0, b, 7.5), "walled off from the Hacker and the middle alike");
+        assert!(hack_catches(grid, a, b, 100.0, b, 7.5), "in sight of the middle");
+        assert!(hack_catches(grid, b, a, 100.0, b, 7.5), "in sight of the Hacker");
     }
 
     #[test]
@@ -2889,6 +2980,25 @@ mod tests {
         assert_eq!((ability.cooldown, ability.active), (OVERRIDE_COOLDOWN, OVERRIDE_LIFE));
         crew.run(((OVERRIDE_LIFE + 0.1) / DT) as usize);
         assert_eq!(crew.up(aimed), 0, "dropped in its time");
+    }
+
+    #[test]
+    fn an_override_starts_an_acid_sprayer_for_its_own_time() {
+        let ranks = SkillRanks::default().with(SkillPath::Deadbolt, 3);
+        let life = ranks.override_life();
+        let mut crew = override_crew(ranks);
+        let at = crew.at + Vec2::X * 100.0;
+        let mut query = crew.app.world_mut().query_filtered::<Entity, With<Blockade>>();
+        kiosk::spawn_blocker(&mut crew.app.world_mut().commands(), Blockade::of(BlockadeKind::Acid, false, 0), at);
+        crew.app.world_mut().flush();
+        let sprayer = query.iter(crew.app.world()).next().expect("just spawned");
+        let credits = crew.credits();
+        crew.press_q(at);
+        assert_eq!(crew.up(sprayer), life.ceil() as u32);
+        assert_eq!(crew.credits(), credits, "free");
+        assert!(crew.app.world().resource::<RoomGrid>().barred_tiles().is_empty(), "it bars nobody");
+        crew.run(((life + 0.1) / DT) as usize);
+        assert_eq!(crew.up(sprayer), 0, "stopped in its time");
     }
 
     #[test]

@@ -678,6 +678,43 @@ ENEMIES = {
             "W": rgb(225, 242, 255),
         },
     ),
+    # Treaded artillery guard, 22x18 so it towers over the rest: a squat
+    # armoured hull on two tread pods, and a turret with a fat mortar tube.
+    "tank": (
+        [
+            "...............kkkk...",
+            "..............kmOOmk..",
+            "..............kSmmSk..",
+            ".............kSmmSk...",
+            "......kkkkkkkSmmSk....",
+            ".....kAAAAAAkSSk......",
+            "....kAAsssAAAkk.......",
+            "....kAvvvvvvAAk.......",
+            "....kaaAAAAaaak.......",
+            "..kkkkkkkkkkkkkkkkkk..",
+            ".kAAsAAAAAAAAAAAAsAAk.",
+            "kAAaYyYyYyYyYyYyYyaAAk",
+            "kAaaaaaaaaaaaaaaaaaaAk",
+            "kkkkkkkkkkkkkkkkkkkkkk",
+            "kTtTtTtTkk..kkTtTtTtTk",
+            "kTTTTTTTk....kTTTTTTTk",
+            "kTtTtTtTk....kTtTtTtTk",
+            ".kkkkkkk......kkkkkkk.",
+        ],
+        {
+            "A": rgb(98, 108, 134),
+            "a": rgb(64, 71, 92),
+            "s": rgb(145, 150, 165),
+            "S": rgb(120, 126, 146),
+            "m": rgb(74, 80, 100),
+            "O": rgb(30, 26, 36),
+            "v": rgb(255, 70, 50),
+            "Y": rgb(255, 190, 40),
+            "y": rgb(40, 34, 30),
+            "T": rgb(52, 56, 70),
+            "t": rgb(110, 116, 134),
+        },
+    ),
 }
 
 
@@ -721,6 +758,61 @@ ANTIMATTER_ORB = (
 )
 
 
+# What a Tank lobs: a finned steel shell with a hazard band, 8x8, and a flat
+# mine, 12x8. Each has a dark lens dead in its middle, where the game lays the
+# blinking fuse light, so it stays put as the shell tumbles.
+TANK_GRENADE = (
+    [
+        "..kkkk..",
+        ".kSSSHk.",
+        "kSSSSSHk",
+        "kRRLLRRk",
+        "kRRLLRRk",
+        "kMMMMMMk",
+        ".kmMMmk.",
+        "kFkkkkFk",
+    ],
+    {
+        "H": rgb(170, 176, 196),
+        "S": rgb(110, 116, 138),
+        "M": rgb(70, 74, 92),
+        "m": rgb(44, 46, 60),
+        "R": rgb(220, 90, 40),
+        "L": rgb(70, 24, 16),
+        "F": rgb(96, 100, 120),
+    },
+)
+TANK_MINE = (
+    [
+        "...kkkkkk...",
+        ".kkMMMMMMkk.",
+        "kMMmmRRmmMMk",
+        "kMmRmLLmRmMk",
+        "kMmmmLLmmmMk",
+        "kdMMMMMMMMdk",
+        ".kddYddYddk.",
+        "...kkkkkk...",
+    ],
+    {
+        "M": rgb(110, 116, 138),
+        "m": rgb(70, 74, 92),
+        "d": rgb(44, 46, 60),
+        "R": rgb(220, 90, 40),
+        "L": rgb(70, 24, 16),
+        "Y": rgb(255, 190, 40),
+    },
+)
+# The fuse light over a charge's lens: white so the game can tint it, soft at
+# the edges.
+CHARGE_LIGHT = [
+    ".ww.",
+    "wWWw",
+    "wWWw",
+    ".ww.",
+]
+CHARGE_GLOW = {"w": rgb(255, 255, 255, 110), "W": WHITE}
+
+
 PROJECTILES = {
     "bolt_cyan": energy_bolt(7, 3, rgb(70, 215, 255)),
     "pellet_orange": energy_bolt(3, 3, rgb(255, 150, 50)),
@@ -737,6 +829,9 @@ PROJECTILES = {
         [OUTLINE, rgb(70, 85, 35), rgb(90, 110, 45), rgb(70, 85, 35), OUTLINE],
         [(0, 0, 0, 0), OUTLINE, OUTLINE, OUTLINE, (0, 0, 0, 0)],
     ],
+    "tank_grenade": from_ascii("tank_grenade", *TANK_GRENADE, width=8, height=8),
+    "tank_mine": from_ascii("tank_mine", *TANK_MINE, width=12, height=8),
+    "charge_light": from_ascii("charge_light", CHARGE_LIGHT, CHARGE_GLOW, width=4, height=4),
     "explosion": None,
 }
 
@@ -3634,6 +3729,108 @@ def transpose(px):
     return [list(col) for col in zip(*px)]
 
 
+# 10x12 acid sprayer, one on the wall at each end of its doorway, where a
+# barrier's emitter post would stand: a glass tank of acid on top, a toxic
+# green hazard band, and a nozzle under it the spray jets from. Square to the
+# camera, like the post. The acid and the nozzle's tip are left dark: the game
+# lays their light over them.
+ACID_POST = (
+    [
+        "..kkkkkk..",
+        ".kHHHHHck.",
+        "kkkkkkkkkk",
+        "khgggggwsk",
+        "khffffffsk",
+        "khFFFFFFsk",
+        "khFFFFFFsk",
+        "kkkkkkkkkk",
+        "kyYyYyYyYk",
+        ".kshNNsck.",
+        "..kkNNkk..",
+        "...kkkk...",
+    ],
+    {
+        "H": rgb(150, 160, 186),
+        "c": rgb(58, 64, 82),
+        "h": rgb(112, 122, 148),
+        "s": rgb(44, 49, 66),
+        "g": rgb(24, 34, 30),
+        "Y": rgb(150, 230, 60),
+        "y": rgb(26, 34, 22),
+        "f": rgb(24, 56, 22),
+        "F": rgb(18, 44, 16),
+        "N": rgb(30, 40, 28),
+    },
+)
+# Just the acid and the nozzle's tip, white, so the game can tint them: dim
+# while the sprayer is stopped, glowing while it runs.
+ACID_GLOW = {
+    "f": rgb(255, 255, 255, 200),
+    "F": rgb(255, 255, 255, 150),
+    "N": WHITE,
+}
+
+
+def acid_spray(frame, frames=4, length=32, depth=40):
+    """One frame of the spray an acid sprayer throws across its two-tile
+    doorway, `length` along it and `depth` through it (the two tiles and
+    their reach out either side): a fan of droplets from the nozzle at each
+    end, flying inward and spreading through the doorway, over a thin
+    churning mist. Played in turn, the droplets stream out of the nozzles.
+    White, so the game tints it and makes it pulse."""
+    px = canvas(length, depth)
+    mid = (depth - 1) / 2
+    # The mist: thickest down the middle of the doorway, thinning out to the
+    # edges of the reach, and churning frame to frame.
+    for y in range(depth):
+        off = abs(y - mid) / mid
+        for x in range(length):
+            a = 70 * (1.0 - off) ** 0.8 + 40 * (noise(x // 2, y // 2, 300 + frame) - 0.5)
+            a = int(max(0, min(255, a)))
+            if a > 10:
+                px[y][x] = (255, 255, 255, a)
+
+    def splat(x, y, a):
+        if 0 <= x < length and 0 <= y < depth:
+            old = px[y][x][3]
+            px[y][x] = (255, 255, 255, max(old, int(a)))
+
+    # The droplets: each flies out of its nozzle on its own heading, the same
+    # path every cycle, `frame` steps along it, with a fainter streak behind.
+    reach = length + 4
+    for side in (0, 1):
+        for i in range(22):
+            spread = (noise(i, side, 310) - 0.5) * 2.2
+            speed = 0.7 + 0.5 * noise(i, side, 320)
+            phase = (noise(i, side, 330) + frame / frames) % 1.0
+            d = phase * reach * speed
+            for back, fade in ((0.0, 1.0), (2.0, 0.45)):
+                along = max(0.0, d - back)
+                x = along if side == 0 else length - 1 - along
+                y = mid + along * spread * 0.62
+                splat(round(x), round(y), 255 * fade * (1.0 - 0.6 * phase))
+                if fade == 1.0 and noise(i, side, 340) > 0.5:
+                    splat(round(x), round(y) + 1, 200 * (1.0 - 0.6 * phase))
+    return px
+
+
+def acid_puddle(length=32, depth=24):
+    """The stain the acid leaves pooled on the floor under a running sprayer:
+    blotchy and uneven, thickest on the doorway's two tiles. White, so the
+    game tints it."""
+    px = canvas(length, depth)
+    mid = (depth - 1) / 2
+    for y in range(depth):
+        off = abs(y - mid) / mid
+        for x in range(length):
+            edge = min(x, length - 1 - x) / 4
+            blot = noise(x // 3, y // 3, 350) * 0.6 + noise(x, y, 360) * 0.4
+            a = 230 * (1.0 - off ** 1.4) * min(1.0, edge) - 90 * blot
+            if a > 30:
+                px[y][x] = (255, 255, 255, int(min(200, a)))
+    return px
+
+
 def vending_screen():
     """The vending machine's lit glass, white with faint scanlines and darker
     edges, tinted in game by the perk in stock."""
@@ -3743,7 +3940,8 @@ def main():
 
     enemies = {}
     for name, (rows, pal) in ENEMIES.items():
-        px = from_ascii(name, rows, pal)
+        # Most are 16x16; the Tank is bigger.
+        px = from_ascii(name, rows, pal, width=len(rows[0]), height=max(SIZE, len(rows)))
         enemies[name] = px
         write_png(ROOT / "enemies" / f"{name}.png", px)
 
@@ -3807,6 +4005,18 @@ def main():
     write_png(ROOT / "kiosk" / "blockade_field.png", field)
     field_v = transpose(field)
     write_png(ROOT / "kiosk" / "blockade_field_v.png", field_v)
+    acid_post = from_ascii("acid_post", *ACID_POST, width=10, height=12)
+    write_png(ROOT / "kiosk" / "acid_post.png", acid_post)
+    glow_rows = ["".join(c if c in ACID_GLOW else "." for c in r) for r in ACID_POST[0]]
+    acid_glow = from_ascii("acid_glow", glow_rows, ACID_GLOW, width=10, height=12)
+    write_png(ROOT / "kiosk" / "acid_glow.png", acid_glow)
+    sprays = [acid_spray(frame) for frame in range(4)]
+    for frame, spray in enumerate(sprays):
+        write_png(ROOT / "kiosk" / f"acid_spray_{frame}.png", spray)
+        write_png(ROOT / "kiosk" / f"acid_spray_v_{frame}.png", transpose(spray))
+    puddle = acid_puddle()
+    write_png(ROOT / "kiosk" / "acid_puddle.png", puddle)
+    write_png(ROOT / "kiosk" / "acid_puddle_v.png", transpose(puddle))
     blast = annihilation()
     write_png(ROOT / "fx" / "annihilation.png", blast)
 
@@ -3829,7 +4039,13 @@ def main():
     write_png(PREVIEW / "prism.png", contact_sheet([prism, prism_open, prism_core, aegis, shard], scale=4))
     write_png(PREVIEW / "perks.png", contact_sheet(list(perks.values()) + list(drops.values())))
     write_png(PREVIEW / "guns.png", contact_sheet(list(guns.values())))
-    write_png(PREVIEW / "kiosk.png", contact_sheet([vending, vending_glass, tank, tank_core, tank_spent, tank_glow, post, post_lens, field, field_v]))
+    write_png(
+        PREVIEW / "kiosk.png",
+        contact_sheet(
+            [vending, vending_glass, tank, tank_core, tank_spent, tank_glow, post, post_lens, field, field_v]
+            + [acid_post, acid_glow, sprays[0], sprays[2], puddle]
+        ),
+    )
     write_png(PREVIEW / "annihilation.png", contact_sheet([blast], scale=2))
     write_png(
         PREVIEW / "fx.png",

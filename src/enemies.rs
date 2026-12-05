@@ -10,6 +10,7 @@ use crate::drops::{EnemyDrop, pick_ammo, spawn_drops};
 use crate::guns::Arsenal;
 use crate::mission::Alarm;
 use crate::net::authority;
+use crate::ordnance::{ChargeKind, lob};
 use crate::perks::{PerkKind, Perks};
 use crate::player::{PirateStatus, Player};
 use crate::room::{FlowField, RoomGrid, Walker};
@@ -61,9 +62,25 @@ pub const EMPOWERED_COLOR: Color = Color::srgb(1.0, 0.45, 0.2);
 /// A frenzied Herald's speed and damage multipliers.
 const FRENZY_SPEED: f32 = 1.9;
 const FRENZY_POWER: f32 = 1.35;
+/// A Tank closes in on a target further off than this, or out of sight, and
+/// backs slowly off from one nearer than `TANK_CLOSE`; in between it holds.
+const TANK_KEEP: f32 = 140.0;
+const TANK_CLOSE: f32 = 60.0;
+/// How fast a Tank backs off, as a share of its speed.
+const TANK_RETREAT: f32 = 0.6;
+/// A Tank lobs at a target in sight this close, after winding up this long.
+const TANK_RANGE: f32 = 190.0;
+const TANK_WINDUP: f32 = 0.7;
+/// Seconds between a Tank's volleys, the last `TANK_COOLDOWN_SPREAD` of it at random.
+const TANK_COOLDOWN: f32 = 3.2;
+const TANK_COOLDOWN_SPREAD: f32 = 0.8;
+/// How far either way of the target's spot each of a Tank's grenades lands.
+const TANK_SCATTER: f32 = 16.0;
+/// How far off the mark a charge a jammed Tank fumbles lands.
+const TANK_JAM_SCATTER: f32 = 36.0;
 /// Odds a downed enemy leaves its bounty behind.
 const CREDIT_DROP_CHANCE: f32 = 0.6;
-/// Odds of an ammo box, rolled once per box (Wardens and Brutes carry two).
+/// Odds of an ammo box, rolled once per box (Wardens, Brutes and Tanks carry two).
 const AMMO_DROP_CHANCE: f32 = 0.4;
 
 pub struct EnemiesPlugin;
@@ -95,7 +112,7 @@ pub enum EnemyKind {
     SentryDrone,
     /// Fast melee alien: winds up, then lunges.
     Stalker,
-    /// Slow armoured tank that fires wide spreads.
+    /// Slow armoured guard that fires wide spreads.
     Warden,
     /// Hulking melee bruiser: plods after you and punches when it gets close.
     Brute,
@@ -105,6 +122,10 @@ pub enum EnemyKind {
     /// Walking generator: wades into the crew inside a field of electricity
     /// that keeps hurting whoever stays in it.
     Conductor,
+    /// Slow walking artillery with the most armour of any guard: keeps its
+    /// distance and lobs grenades and mines that blow a few seconds after they
+    /// land (see `ordnance.rs`).
+    Tank,
 }
 
 /// Which way a Herald's rally went.
@@ -203,6 +224,18 @@ const CONDUCTOR: EnemyStats = EnemyStats {
     bounty: (35, 60),
 };
 
+const TANK: EnemyStats = EnemyStats {
+    sprite: "sprites/enemies/tank.png",
+    health: 600.0,
+    speed: 14.0,
+    hurtbox: 10.0,
+    half: 7.0,
+    sight: 140.0,
+    knockback_taken: 0.0,
+    death_color: Color::srgb(0.6, 0.66, 0.42),
+    bounty: (80, 130),
+};
+
 impl EnemyKind {
     pub fn from_char(c: char) -> Option<Self> {
         Some(match c {
@@ -212,6 +245,7 @@ impl EnemyKind {
             'b' => Self::Brute,
             'g' => Self::Herald,
             'z' => Self::Conductor,
+            't' => Self::Tank,
             _ => return None,
         })
     }
@@ -229,10 +263,12 @@ impl EnemyKind {
             Self::Brute => &BRUTE,
             Self::Herald => &HERALD,
             Self::Conductor => &CONDUCTOR,
+            Self::Tank => &TANK,
         }
     }
 
-    pub const ALL: [EnemyKind; 6] = [Self::SentryDrone, Self::Stalker, Self::Warden, Self::Brute, Self::Herald, Self::Conductor];
+    pub const ALL: [EnemyKind; 7] =
+        [Self::SentryDrone, Self::Stalker, Self::Warden, Self::Brute, Self::Herald, Self::Conductor, Self::Tank];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -242,6 +278,7 @@ impl EnemyKind {
             Self::Brute => "BRUTE",
             Self::Herald => "HERALD",
             Self::Conductor => "CONDUCTOR",
+            Self::Tank => "TANK",
         }
     }
 
@@ -253,6 +290,7 @@ impl EnemyKind {
             Self::Warden => "HEAVY",
             Self::Herald => "SUPPORT",
             Self::Conductor => "AREA",
+            Self::Tank => "ARTILLERY",
         }
     }
 
@@ -261,15 +299,21 @@ impl EnemyKind {
         match self {
             Self::SentryDrone => "Hovers at mid range, strafing, and fires three-round bursts.",
             Self::Stalker => "Fast alien. Winds up, then lunges: sidestep it.",
-            Self::Warden => "Slow armoured tank. Holds its ground and fires wide spreads.",
+            Self::Warden => "Slow armoured guard. Holds its ground and fires wide spreads.",
             Self::Brute => "Hulking bruiser. Plods after you and punches hard up close.",
             Self::Herald => "Rallies on sight: a war cry that empowers guards nearby for good, or alone, a frenzy. Stun it to stop it.",
             Self::Conductor => "A crackling field of small, constant jolts. Stun it to cut the power. Hacked, it refills shields faster.",
+            Self::Tank => "Slow and armoured to the teeth. Lobs grenades and drops mines that blow a few seconds later: keep moving.",
         }
     }
 
     pub fn sprite(self) -> &'static str {
         self.stats().sprite
+    }
+
+    /// How far from its middle a hit, or a hack's circle, reaches it.
+    pub fn hurtbox(self) -> f32 {
+        self.stats().hurtbox
     }
 
     pub fn health(self) -> f32 {
@@ -342,6 +386,8 @@ pub struct Enemy {
     phase: Option<HeraldPhase>,
     /// A Hacker nearby is jamming it: its attacks may miss.
     jammed: bool,
+    /// A Tank's next volley is a mine rather than grenades.
+    mine_next: bool,
 }
 
 impl Enemy {
@@ -456,6 +502,7 @@ fn spawn_guard(commands: &mut Commands, kind: EnemyKind, pos: Vec2, alerted: boo
             empowered,
             phase: None,
             jammed: false,
+            mine_next: false,
         };
     commands.spawn((
         Level,
@@ -473,30 +520,36 @@ fn spawn_guard(commands: &mut Commands, kind: EnemyKind, pos: Vec2, alerted: boo
 
 fn dress_enemy(add: On<Add<EnemyLook>>, mut commands: Commands, assets: Res<AssetServer>, looks: Query<&EnemyLook>) {
     let Ok(look) = looks.get(add.entity) else { return };
+    // The Tank is the one guard bigger than a tile: its shadow spreads under
+    // its treads, its bars clear its mortar, and its ring goes round its hull.
+    let big = look.kind == EnemyKind::Tank;
+    let shadow = if big { Vec3::new(1.8, 1.3, 1.0) } else { Vec3::ONE };
+    let (ring_y, ring) = if big { (-6.0, Vec2::new(34.0, 18.0)) } else { (-4.0, Vec2::new(24.0, 14.0)) };
+    let bar_y = if big { 12.5 } else { 11.0 };
     commands
         .entity(add.entity)
         .insert(Sprite::from_image(assets.load(look.kind.stats().sprite)))
         .with_children(|parent| {
             parent.spawn((
                 Sprite::from_image(assets.load("sprites/shadow.png")),
-                Transform::from_xyz(0.0, 0.0, -0.1),
+                Transform::from_xyz(0.0, 0.0, -0.1).with_scale(shadow),
             ));
             parent.spawn((
                 PowerRing,
                 Sprite { image: assets.load("sprites/fx/shock_ring.png"), color: EMPOWERED_COLOR, ..default() },
-                Transform::from_xyz(0.0, -4.0, -0.05).with_scale(Vec3::new(24.0 / 113.0, 14.0 / 113.0, 1.0)),
+                Transform::from_xyz(0.0, ring_y, -0.05).with_scale((ring / 113.0).extend(1.0)),
                 Visibility::Hidden,
             ));
             parent.spawn((
                 HealthBar { fill: false },
                 Sprite::from_color(Color::srgba(0.0, 0.0, 0.0, 0.75), Vec2::new(14.0, 3.0)),
-                Transform::from_xyz(0.0, 11.0, 1.0),
+                Transform::from_xyz(0.0, bar_y, 1.0),
                 Visibility::Hidden,
             ));
             parent.spawn((
                 HealthBar { fill: true },
                 Sprite::from_color(Color::srgb(1.0, 0.3, 0.3), Vec2::new(12.0, 1.0)),
-                Transform::from_xyz(0.0, 11.0, 1.1),
+                Transform::from_xyz(0.0, bar_y, 1.1),
                 Visibility::Hidden,
             ));
         });
@@ -967,6 +1020,41 @@ fn think(
                 enemy.velocity = if los && dist < ARC_RADIUS * 0.5 { Vec2::ZERO } else { chase * stats.speed };
             }
 
+            // Keeps its distance and lobs from there, backing slowly off from
+            // anyone who gets close.
+            (EnemyKind::Tank, AiState::Hunt) => {
+                enemy.velocity = if !los || dist > TANK_KEEP {
+                    chase * stats.speed
+                } else if dist < TANK_CLOSE {
+                    -dir * stats.speed * TANK_RETREAT
+                } else {
+                    Vec2::ZERO
+                };
+                if los && dist < TANK_RANGE && enemy.attack_cooldown <= 0.0 {
+                    enemy.state = AiState::Telegraph;
+                    enemy.timer = TANK_WINDUP;
+                }
+            }
+            (EnemyKind::Tank, AiState::Telegraph) => {
+                enemy.velocity = Vec2::ZERO;
+                if enemy.timer <= 0.0 {
+                    // Grenades and a mine by turns, where the target stands now.
+                    if enemy.mine_next {
+                        let to = jam_spot(&mut rng, jammed, target);
+                        lob(&mut commands, &grid, ChargeKind::Mine, side, pos, to, power);
+                    } else {
+                        for _ in 0..2 {
+                            let spot = target + Vec2::new(rng.signed(), rng.signed()) * TANK_SCATTER;
+                            let to = jam_spot(&mut rng, jammed, spot);
+                            lob(&mut commands, &grid, ChargeKind::Grenade, side, pos, to, power);
+                        }
+                    }
+                    enemy.mine_next = !enemy.mine_next;
+                    enemy.state = AiState::Hunt;
+                    enemy.attack_cooldown = TANK_COOLDOWN + rng.unit() * TANK_COOLDOWN_SPREAD;
+                }
+            }
+
             (_, state) => {
                 // States a kind never enters (e.g. a drone lunging); recover gracefully.
                 debug_assert!(false, "{:?} has no {state:?} behaviour", enemy.kind);
@@ -1014,6 +1102,16 @@ fn think(
 /// Whether a guard's blow misses, if a Hacker is jamming it.
 pub(crate) fn whiffs(rng: &mut Rng, jammed: bool) -> bool {
     jammed && rng.unit() < JAM_MISS
+}
+
+/// Where a guard's lobbed charge lands: if a Hacker is jamming it, now and
+/// then well off `spot`.
+fn jam_spot(rng: &mut Rng, jammed: bool, spot: Vec2) -> Vec2 {
+    if whiffs(rng, jammed) {
+        spot + Vec2::from_angle(rng.unit() * std::f32::consts::TAU) * TANK_JAM_SCATTER * (0.6 + 0.4 * rng.unit())
+    } else {
+        spot
+    }
 }
 
 /// Where a guard's shot goes: if a Hacker is jamming it, now and then well
@@ -1159,7 +1257,7 @@ fn enemy_deaths(
             let (lo, hi) = stats.bounty;
             let credits = lo + (rng.unit() * (hi - lo) as f32).round() as u32;
             // Each drop is its own roll, so a body may leave nothing at all.
-            let ammo_rolls = if matches!(enemy.kind, EnemyKind::Warden | EnemyKind::Brute) { 2 } else { 1 };
+            let ammo_rolls = if matches!(enemy.kind, EnemyKind::Warden | EnemyKind::Brute | EnemyKind::Tank) { 2 } else { 1 };
             let mut drops = Vec::new();
             // A boss's summons leave only ammo behind.
             if !summoned && rng.unit() < CREDIT_DROP_CHANCE {
@@ -1184,9 +1282,10 @@ pub fn roll_reinforcement(rng: &mut Rng, alarm_level: f32) -> EnemyKind {
     let warden = 0.08 * alarm_level;
     let brute = 0.06 * alarm_level;
     // Heralds come with the reinforcements, to rally them, Conductors to pin the
-    // crew down for them.
+    // crew down for them, and once the alarm is up the odd Tank to shell them.
     let herald = 0.05 + 0.03 * alarm_level;
     let conductor = 0.04 + 0.02 * alarm_level;
+    let tank = 0.02 * alarm_level;
     if r < warden {
         EnemyKind::Warden
     } else if r < warden + brute {
@@ -1195,7 +1294,9 @@ pub fn roll_reinforcement(rng: &mut Rng, alarm_level: f32) -> EnemyKind {
         EnemyKind::Herald
     } else if r < warden + brute + herald + conductor {
         EnemyKind::Conductor
-    } else if r < warden + brute + herald + conductor + 0.4 {
+    } else if r < warden + brute + herald + conductor + tank {
+        EnemyKind::Tank
+    } else if r < warden + brute + herald + conductor + tank + 0.4 {
         EnemyKind::Stalker
     } else {
         EnemyKind::SentryDrone
@@ -1203,7 +1304,7 @@ pub fn roll_reinforcement(rng: &mut Rng, alarm_level: f32) -> EnemyKind {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use bevy::state::app::StatesPlugin;
@@ -1215,10 +1316,11 @@ mod tests {
     use crate::combat::Fx;
     use crate::deckgen::{COLS, ROWS};
     use crate::net::{HOST_ID, NetMode, StartSession};
+    use crate::ordnance::{Charge, ChargeKind, GRENADE_FUSE};
     use crate::player::CrewSize;
     use crate::room::NextSeed;
 
-    const DT: f32 = 1.0 / 60.0;
+    pub(crate) const DT: f32 = 1.0 / 60.0;
     /// Room for a guard or a pirate.
     const CLEAR: Vec2 = Vec2::splat(6.0);
 
@@ -1231,15 +1333,15 @@ mod tests {
     /// around to change the sums: `inside` a Conductor's reach of it, `outside`
     /// beyond it. The first wave comes 8 s after a guard spots them, well after
     /// any test here is done.
-    struct Arena {
-        app: App,
-        centre: Vec2,
-        inside: Entity,
-        outside: Entity,
+    pub(crate) struct Arena {
+        pub(crate) app: App,
+        pub(crate) centre: Vec2,
+        pub(crate) inside: Entity,
+        pub(crate) outside: Entity,
     }
 
     impl Arena {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let mut app = App::new();
             let loadouts = [HOST_ID, HOST_ID + 1].map(|id| (id, Loadout::new(PirateClass::Gunner)));
             app.add_plugins((MinimalPlugins, StatesPlugin))
@@ -1289,7 +1391,7 @@ mod tests {
             arena
         }
 
-        fn put(&mut self, entity: Entity, at: Vec2) {
+        pub(crate) fn put(&mut self, entity: Entity, at: Vec2) {
             let mut transform = self.app.world_mut().get_mut::<Transform>(entity).unwrap();
             transform.translation.x = at.x;
             transform.translation.y = at.y;
@@ -1303,27 +1405,45 @@ mod tests {
             guard
         }
 
+        /// A Tank at `at`, awake, its next volley due the moment it has a
+        /// target in range.
+        fn tank(&mut self, at: Vec2) -> Entity {
+            let guard = spawn_enemy(&mut self.app.world_mut().commands(), EnemyKind::Tank, at, true);
+            self.app.world_mut().flush();
+            self.enemy(guard).attack_cooldown = 0.0;
+            guard
+        }
+
+        /// Every charge in play: its kind, whose it is, and where it is.
+        fn charges(&mut self) -> Vec<(Entity, ChargeKind, bool, Vec2)> {
+            let mut charges = self.app.world_mut().query::<(Entity, &Charge, &Transform)>();
+            charges
+                .iter(self.app.world())
+                .map(|(e, c, t)| (e, c.kind, c.hacked, t.translation.truncate()))
+                .collect()
+        }
+
         /// A Warden frozen at `at`, to be hit and hit nothing back.
-        fn target(&mut self, at: Vec2) -> Entity {
+        pub(crate) fn target(&mut self, at: Vec2) -> Entity {
             let guard = spawn_enemy(&mut self.app.world_mut().commands(), EnemyKind::Warden, at, true);
             self.app.world_mut().flush();
             self.enemy(guard).stun(1000.0);
             guard
         }
 
-        fn enemy(&mut self, guard: Entity) -> Mut<'_, Enemy> {
+        pub(crate) fn enemy(&mut self, guard: Entity) -> Mut<'_, Enemy> {
             self.app.world_mut().get_mut::<Enemy>(guard).unwrap()
         }
 
-        fn health(&mut self, entity: Entity) -> Mut<'_, Health> {
+        pub(crate) fn health(&mut self, entity: Entity) -> Mut<'_, Health> {
             self.app.world_mut().get_mut::<Health>(entity).unwrap()
         }
 
-        fn lost(&mut self, entity: Entity) -> f32 {
+        pub(crate) fn lost(&mut self, entity: Entity) -> f32 {
             self.health(entity).taken
         }
 
-        fn run(&mut self, frames: usize) {
+        pub(crate) fn run(&mut self, frames: usize) {
             for _ in 0..frames {
                 self.app.update();
             }
@@ -1556,5 +1676,114 @@ mod tests {
         let conductors = (0..rolls).filter(|_| roll_reinforcement(&mut rng, 2.0) == EnemyKind::Conductor).count();
         // 0.04 + 0.02 * 2 of them.
         assert!((700..900).contains(&conductors), "{conductors} of {rolls}");
+    }
+
+    /// Seconds as whole frames, and one more.
+    fn frames(secs: f32) -> usize {
+        (secs / DT) as usize + 1
+    }
+
+    #[test]
+    fn a_tank_is_slow_and_the_toughest_guard() {
+        assert!(EnemyKind::Tank.stats().speed < EnemyKind::Brute.stats().speed);
+        for kind in EnemyKind::ALL {
+            assert!(kind == EnemyKind::Tank || kind.health() < EnemyKind::Tank.health(), "{kind:?}");
+        }
+        assert_eq!(EnemyKind::from_char('t'), Some(EnemyKind::Tank));
+        assert!(EnemyKind::ALL.contains(&EnemyKind::Tank));
+    }
+
+    #[test]
+    fn a_tank_lobs_grenades_and_mines_by_turns() {
+        let mut arena = Arena::new();
+        let tank = arena.tank(arena.centre - Vec2::X * 60.0);
+        let (inside, outside) = (arena.inside, arena.outside);
+        // Nobody gets hurt, so the target holds still for the count.
+        arena.health(inside).warded = 1000.0;
+        arena.put(outside, arena.centre + Vec2::Y * 2000.0);
+        let target = arena.centre + Vec2::X * 30.0;
+        let mut volleys = Vec::new();
+        for _ in 0..4 {
+            let before: Vec<Entity> = arena.charges().iter().map(|c| c.0).collect();
+            let new = |arena: &mut Arena| arena.charges().into_iter().filter(|c| !before.contains(&c.0)).collect::<Vec<_>>();
+            arena.run(frames(TANK_WINDUP) - 2);
+            assert!(new(&mut arena).is_empty(), "it winds up first");
+            assert_eq!(arena.enemy(tank).state, AiState::Telegraph);
+            // Seeing its target takes a frame, and so can the last of the wind-up.
+            arena.run(4);
+            let lobbed = new(&mut arena);
+            assert!(lobbed.iter().all(|(_, _, hacked, _)| !hacked));
+            assert!(arena.enemy(tank).attack_cooldown >= TANK_COOLDOWN - 4.0 * DT, "and then waits");
+            volleys.push(lobbed.iter().map(|(_, kind, ..)| *kind).collect::<Vec<_>>());
+            // Landing, well before any fuse runs out.
+            arena.run(frames(0.5));
+            for (.., at) in new(&mut arena) {
+                assert!(at.distance(target) <= TANK_SCATTER * 1.5, "lands by the target: {at} vs {target}");
+            }
+            arena.enemy(tank).attack_cooldown = 0.0;
+        }
+        let grenades = vec![ChargeKind::Grenade; 2];
+        assert_eq!(volleys, [grenades.clone(), vec![ChargeKind::Mine], grenades, vec![ChargeKind::Mine]]);
+    }
+
+    #[test]
+    fn a_tank_keeps_its_distance() {
+        let mut arena = Arena::new();
+        let tank = arena.tank(arena.centre + Vec2::X * 20.0);
+        arena.enemy(tank).attack_cooldown = 1000.0;
+        let (inside, outside) = (arena.inside, arena.outside);
+        arena.put(outside, arena.centre + Vec2::Y * 2000.0);
+        arena.put(inside, arena.centre + Vec2::X * 30.0);
+        arena.run(1);
+        let velocity = arena.enemy(tank).velocity;
+        assert!(velocity.x < 0.0 && velocity.length() < EnemyKind::Tank.stats().speed, "backs slowly off: {velocity}");
+        arena.put(inside, arena.centre - Vec2::X * 60.0);
+        arena.run(1);
+        assert_eq!(arena.enemy(tank).velocity, Vec2::ZERO, "holds at range");
+    }
+
+    #[test]
+    fn a_stunned_tank_lobs_nothing() {
+        let mut arena = Arena::new();
+        let tank = arena.tank(arena.centre - Vec2::X * 60.0);
+        let outside = arena.outside;
+        arena.put(outside, arena.centre + Vec2::Y * 2000.0);
+        arena.run(frames(TANK_WINDUP / 2.0));
+        assert_eq!(arena.enemy(tank).state, AiState::Telegraph);
+        arena.enemy(tank).stun(1.0);
+        arena.run(frames(TANK_WINDUP));
+        assert!(arena.charges().is_empty(), "the wind-up was cut");
+    }
+
+    #[test]
+    fn a_hacked_tank_shells_the_station() {
+        let mut arena = Arena::new();
+        let tank = arena.tank(arena.centre - Vec2::X * 40.0);
+        arena.enemy(tank).hack();
+        arena.enemy(tank).attack_cooldown = 0.0;
+        let (inside, outside) = (arena.inside, arena.outside);
+        arena.put(outside, arena.centre + Vec2::Y * 2000.0);
+        // Its pirate stands right by the guard it's shelling.
+        let warden = arena.target(arena.centre + Vec2::X * 20.0);
+        arena.run(frames(TANK_WINDUP) + 2);
+        let charges = arena.charges();
+        assert_eq!(charges.len(), 2, "a grenade volley");
+        assert!(charges.iter().all(|(_, kind, hacked, _)| *kind == ChargeKind::Grenade && *hacked));
+        arena.enemy(tank).attack_cooldown = 1000.0;
+        arena.run(frames(0.5 + GRENADE_FUSE));
+        assert!(arena.charges().is_empty(), "both went off");
+        assert!(arena.lost(warden) > 0.0);
+        assert_eq!(arena.lost(inside), 0.0, "the crew is spared");
+    }
+
+    #[test]
+    fn tanks_come_with_a_raised_alarm() {
+        let mut rng = Rng::new(9);
+        let rolls = 10_000;
+        let calm = (0..rolls).filter(|_| roll_reinforcement(&mut rng, 0.0) == EnemyKind::Tank).count();
+        assert_eq!(calm, 0);
+        let tanks = (0..rolls).filter(|_| roll_reinforcement(&mut rng, 2.0) == EnemyKind::Tank).count();
+        // 0.02 * 2 of them.
+        assert!((300..500).contains(&tanks), "{tanks} of {rolls}");
     }
 }

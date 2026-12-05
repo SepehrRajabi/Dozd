@@ -7,7 +7,7 @@ use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::ui::Pressed;
-use bevy::ui_widgets::{Activate, Button};
+use bevy::ui_widgets::{Activate, Button, ScrollArea};
 use bevy::window::{CursorOptions, PrimaryWindow};
 
 use crate::abilities::{Active, Passive};
@@ -96,6 +96,7 @@ impl Plugin for MenuPlugin {
                     draw_fields,
                     update_host_hint,
                     back_on_escape,
+                    scroll_codex,
                     update_setting_values.run_if(resource_changed::<Settings>),
                 )
                     .run_if(in_state(GameState::Menu)),
@@ -2153,7 +2154,7 @@ fn show_skill_message(
 struct Entry {
     sprite: &'static str,
     /// How big its picture draws: a whole multiple of the sprite's pixels.
-    art: f32,
+    art: Vec2,
     name: &'static str,
     /// A word on what kind of thing it is, beside the name.
     tag: &'static str,
@@ -2189,7 +2190,7 @@ fn boss_color(kind: KeeperKind) -> Color {
 fn perks_screen(mut commands: Commands, assets: Res<AssetServer>) {
     let entries = PerkKind::ALL.map(|perk| Entry {
         sprite: perk.sprite(),
-        art: 64.0,
+        art: Vec2::splat(64.0),
         name: perk.name(),
         tag: perk.category(),
         note: perk.duration().map_or("INSTANT".into(), |secs| format!("{secs:.0}s")),
@@ -2210,7 +2211,8 @@ fn perks_screen(mut commands: Commands, assets: Res<AssetServer>) {
 fn enemies_screen(mut commands: Commands, assets: Res<AssetServer>) {
     let guards = EnemyKind::ALL.map(|kind| Entry {
         sprite: kind.sprite(),
-        art: 64.0,
+        // Four times its sprite: the Tank's is 22 by 18, the rest 16 square.
+        art: if kind == EnemyKind::Tank { Vec2::new(88.0, 72.0) } else { Vec2::splat(64.0) },
         name: kind.name(),
         tag: kind.role(),
         note: format!("{:.0} HP", kind.health()),
@@ -2221,7 +2223,7 @@ fn enemies_screen(mut commands: Commands, assets: Res<AssetServer>) {
     let bosses = KeeperKind::ALL.map(|kind| Entry {
         sprite: kind.sprite(),
         // Twice its sprite: the prism's is a little bigger than the rest.
-        art: if kind == KeeperKind::Prism { 88.0 } else { 80.0 },
+        art: Vec2::splat(if kind == KeeperKind::Prism { 88.0 } else { 80.0 }),
         name: kind.name(),
         tag: kind.role(),
         note: String::new(),
@@ -2237,11 +2239,59 @@ fn enemies_screen(mut commands: Commands, assets: Res<AssetServer>) {
         &[
             Section { heading: None, entries: guards.into(), card_width: CARD_WIDTH },
             // Two a row: their write-ups are long, and wider cards keep them
-            // short enough for every boss to fit a 720 px tall window.
+            // short, so there's less to scroll.
             Section { heading: Some("BOSSES"), entries: bosses.into(), card_width: WIDE_CARD_WIDTH },
         ],
         100.0,
     );
+}
+
+/// A codex screen's page of cards.
+#[derive(Component)]
+struct Codex;
+
+/// Pixels a second a codex screen scrolls with the arrow keys, page keys,
+/// d-pad or left stick.
+const CODEX_SCROLL: f32 = 600.0;
+
+/// Scrolls a codex screen that runs past the bottom of the window from the
+/// keyboard or a gamepad, as the wheel does.
+fn scroll_codex(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    pads: Query<&Gamepad>,
+    mut pages: Query<(&ComputedNode, &mut ScrollPosition), With<Codex>>,
+) {
+    let mut dir = 0.0;
+    if keys.any_pressed([KeyCode::ArrowDown, KeyCode::PageDown]) {
+        dir += 1.0;
+    }
+    if keys.any_pressed([KeyCode::ArrowUp, KeyCode::PageUp]) {
+        dir -= 1.0;
+    }
+    for pad in &pads {
+        if pad.pressed(GamepadButton::DPadDown) {
+            dir += 1.0;
+        }
+        if pad.pressed(GamepadButton::DPadUp) {
+            dir -= 1.0;
+        }
+        let stick = pad.left_stick().y;
+        if stick.abs() > 0.3 {
+            dir -= stick;
+        }
+    }
+    if dir == 0.0 {
+        return;
+    }
+    let step = f32::clamp(dir, -1.0, 1.0) * CODEX_SCROLL * time.delta_secs();
+    for (node, mut scroll) in &mut pages {
+        let room = ((node.content_size().y - node.size().y) * node.inverse_scale_factor).max(0.0);
+        let y = (scroll.y + step).clamp(0.0, room);
+        if scroll.y != y {
+            scroll.y = y;
+        }
+    }
 }
 
 /// A full-screen grid of cards, each a picture beside its name and what it
@@ -2257,17 +2307,21 @@ fn codex_screen(
     card_height: f32,
 ) {
     // Every picture gets a column as wide as the biggest, so the text lines up.
-    let art = sections.iter().flat_map(|s| &s.entries).map(|e| e.art).fold(0.0, f32::max);
+    let art = sections.iter().flat_map(|s| &s.entries).map(|e| e.art.x).fold(0.0, f32::max);
     commands
         .spawn((
             DespawnOnExit(screen),
+            // Taller than the window, it scrolls: with the wheel, or see `scroll_codex`.
+            Codex,
+            ScrollArea,
             Node {
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
-                padding: UiRect::top(Val::Px(24.0)),
+                padding: UiRect::vertical(Val::Px(24.0)),
                 row_gap: Val::Px(10.0),
+                overflow: Overflow::scroll_y(),
                 ..default()
             },
         ))
@@ -2284,7 +2338,7 @@ fn codex_screen(
                         row_gap: Val::Px(16.0),
                         flex_wrap: FlexWrap::Wrap,
                         justify_content: JustifyContent::Center,
-                        // Three cards a row, so it all fits a 720 px tall window.
+                        // Three cards a row, as many as fit a 1280 px wide window.
                         max_width: Val::Px(1180.0),
                         ..default()
                     })
@@ -2313,8 +2367,8 @@ fn codex_screen(
                                 .with_child((
                                     ImageNode::new(assets.load(entry.sprite)),
                                     Node {
-                                        width: Val::Px(entry.art),
-                                        height: Val::Px(entry.art),
+                                        width: Val::Px(entry.art.x),
+                                        height: Val::Px(entry.art.y),
                                         flex_shrink: 0.0,
                                         ..default()
                                     },

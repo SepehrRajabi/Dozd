@@ -7,7 +7,7 @@ use crate::mission::Alarm;
 use crate::net::{LocalPlayer, authority};
 use crate::player::{Controls, PirateStatus, Player};
 use crate::hud::{self, HudSlot};
-use crate::kiosk::{self, ANTIMATTER_COLOR, AntimatterTank, BLOCKADE_COLOR, Blockade, TankState, VendPick, VendingMachine};
+use crate::kiosk::{self, ANTIMATTER_COLOR, AntimatterTank, Blockade, BlockadeKind, TankState, VendPick, VendingMachine};
 use crate::perks::PerkKind;
 use crate::vault::{VAULT_REACH, Vault};
 use crate::{GameState, Level};
@@ -204,8 +204,8 @@ enum InReach {
 
 /// Loose loot in reach comes first, then the fixture the host would pick
 /// (`kiosk::nearest_fixture`). A spent container has nothing left to offer,
-/// so it never stands in front of anything else; a blockade, raised or not,
-/// always takes the press.
+/// so it never stands in front of anything else; a blocker of either kind,
+/// running or not, always takes the press.
 fn in_reach(
     pos: Vec2,
     loot: &Query<(Entity, &LootKind, &Transform)>,
@@ -237,9 +237,27 @@ fn fixture_prompt(fixture: Fixture, credits: u32, pick: PerkKind) -> (String, Co
         Fixture::Tank(a) if a.state != TankState::Idle => ("Armed  -  lure a guard close".into(), ANTIMATTER_COLOR),
         Fixture::Tank(a) if credits < a.price => (format!("Anti-matter  -  need {} cr", a.price), SHORT_COLOR),
         Fixture::Tank(a) => (format!("Arm anti-matter  ({} cr)", a.price), ANTIMATTER_COLOR),
-        Fixture::Blockade(b) if b.raised() => (format!("Blockade up  -  {}s", b.up), BLOCKADE_COLOR.mix(&hud::DIM, 0.4)),
-        Fixture::Blockade(b) if credits < b.price => (format!("Blockade  -  need {} cr", b.price), SHORT_COLOR),
-        Fixture::Blockade(b) => (format!("Raise blockade  ({} cr)", b.price), BLOCKADE_COLOR),
+        Fixture::Blockade(b) if b.raised() => {
+            let what = match b.kind {
+                BlockadeKind::Barrier => "Blockade up",
+                BlockadeKind::Acid => "Acid spraying",
+            };
+            (format!("{what}  -  {}s", b.up), b.color().mix(&hud::DIM, 0.4))
+        }
+        Fixture::Blockade(b) if credits < b.price => {
+            let what = match b.kind {
+                BlockadeKind::Barrier => "Blockade",
+                BlockadeKind::Acid => "Acid spray",
+            };
+            (format!("{what}  -  need {} cr", b.price), SHORT_COLOR)
+        }
+        Fixture::Blockade(b) => {
+            let what = match b.kind {
+                BlockadeKind::Barrier => "Raise blockade",
+                BlockadeKind::Acid => "Start acid spray",
+            };
+            (format!("{what}  ({} cr)", b.price), b.color())
+        }
     }
 }
 
@@ -487,16 +505,35 @@ fn update_shop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kiosk::ACID_COLOR;
 
     #[test]
     fn a_blockade_prompt_says_what_e_does() {
         let pick = PerkKind::ALL[0];
-        let down = Blockade { vertical: false, up: 0, price: 300 };
+        let down = Blockade::new(false, 0);
         assert_eq!(fixture_prompt(Fixture::Blockade(down), 300, pick).0, "Raise blockade  (300 cr)");
         let (short, tint) = fixture_prompt(Fixture::Blockade(down), 299, pick);
         assert_eq!((short.as_str(), tint), ("Blockade  -  need 300 cr", SHORT_COLOR));
         // Raised, E does nothing, however much the haul holds.
         let up = Blockade { up: 7, ..down };
         assert_eq!(fixture_prompt(Fixture::Blockade(up), 5000, pick).0, "Blockade up  -  7s");
+    }
+
+    #[test]
+    fn an_acid_sprayer_prompt_says_what_e_does() {
+        let pick = PerkKind::ALL[0];
+        let stopped = Blockade::of(BlockadeKind::Acid, true, 0);
+        assert_eq!(
+            fixture_prompt(Fixture::Blockade(stopped), 450, pick),
+            ("Start acid spray  (450 cr)".to_string(), ACID_COLOR)
+        );
+        let (short, tint) = fixture_prompt(Fixture::Blockade(stopped), 449, pick);
+        assert_eq!((short.as_str(), tint), ("Acid spray  -  need 450 cr", SHORT_COLOR));
+        // Running, E does nothing, however much the haul holds.
+        let running = Blockade { up: 3, ..stopped };
+        assert_eq!(fixture_prompt(Fixture::Blockade(running), 5000, pick).0, "Acid spraying  -  3s");
+        // Priced by deck like everything else.
+        let deeper = Blockade::of(BlockadeKind::Acid, false, 2);
+        assert_eq!(fixture_prompt(Fixture::Blockade(deeper), 0, pick).0, "Acid spray  -  need 900 cr");
     }
 }

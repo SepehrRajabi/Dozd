@@ -356,6 +356,14 @@ pub struct Grenade {
 /// Peak height of a grenade's arc for every second of flight.
 const LOB_HEIGHT: f32 = 40.0;
 
+/// Where something lobbed from `from` at `to`, `flight` seconds in the air,
+/// is `t` of the way through it: on a line between them, lifted by an arc
+/// that peaks halfway, higher the longer the flight.
+pub(crate) fn lob_arc(from: Vec2, to: Vec2, flight: f32, t: f32) -> Vec2 {
+    let height = LOB_HEIGHT * flight * 4.0 * t * (1.0 - t);
+    from.lerp(to, t) + Vec2::Y * height
+}
+
 pub fn spawn_grenade(commands: &mut Commands, grenade: Grenade) {
     let pos = grenade.from;
     commands.spawn((
@@ -1055,8 +1063,7 @@ fn move_grenades(
     for (entity, mut grenade, mut transform) in &mut grenades {
         grenade.age += time.delta_secs();
         let t = (grenade.age / grenade.flight).min(1.0);
-        let height = LOB_HEIGHT * grenade.flight * 4.0 * t * (1.0 - t);
-        let pos = grenade.from.lerp(grenade.to, t) + Vec2::Y * height;
+        let pos = lob_arc(grenade.from, grenade.to, grenade.flight, t);
         // It tumbles in the view (see `Spin`), not here.
         transform.translation = pos.extend(transform.translation.z);
         if t < 1.0 {

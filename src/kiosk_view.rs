@@ -1,6 +1,6 @@
-//! How vending machines, anti-matter containers and blockades look (see
-//! `kiosk.rs`). Everything hangs off children, so the replicated `Transform`
-//! is never touched. Fixtures sit at z 3, under loot (5), guards (8) and
+//! How vending machines, anti-matter containers and doorway blockers, barriers
+//! and acid sprayers, look (see `kiosk.rs`). Everything hangs off children, so
+//! the replicated `Transform` is never touched. Fixtures sit at z 3, under loot (5), guards (8) and
 //! pirates (10).
 
 use bevy::prelude::*;
@@ -9,7 +9,8 @@ use crate::abilities::Active;
 use crate::class::Ability;
 use crate::combat::Health;
 use crate::kiosk::{
-    self, ANTIMATTER_COLOR, AntimatterTank, BLOCKADE_COLOR, Blockade, TANK_TRIGGER, TankState, VendPick, VendingMachine,
+    self, ACID_COLOR, ANTIMATTER_COLOR, AntimatterTank, BLOCKADE_COLOR, Blockade, BlockadeKind, TANK_TRIGGER, TankState,
+    VendPick, VendingMachine,
 };
 use crate::loot::{self, LootKind};
 use crate::net::LocalPlayer;
@@ -57,6 +58,12 @@ const DROP_BLINK: f32 = 0.3;
 const DROP_ON: f32 = 0.18;
 /// Seconds between the field's crackle shifting.
 const SHIMMER: f32 = 0.09;
+/// The frames of an acid sprayer's spray, played in turn so the droplets
+/// stream out of the nozzles, and the seconds each shows.
+const SPRAY_FRAMES: usize = 4;
+const SPRAY_FRAME: f32 = 0.07;
+/// How far past the edge of its spray a sprayer's seconds left show.
+const ACID_COUNTDOWN_PAST: f32 = 4.0;
 
 pub struct KioskViewPlugin;
 
@@ -65,7 +72,7 @@ impl Plugin for KioskViewPlugin {
         app.add_observer(dress_vending)
             .add_observer(dress_tank)
             .add_observer(dress_blockade)
-            .add_systems(Update, (draw_vending, draw_tanks, draw_blockades));
+            .add_systems(Update, (draw_vending, draw_tanks, draw_blockades, draw_sprays));
     }
 }
 
@@ -334,11 +341,13 @@ fn draw_tanks(
     }
 }
 
-/// An emitter post, on the wall at one end of a blockade's doorway.
+/// An emitter post, or an acid sprayer's nozzle, on the wall at one end of a
+/// blocker's doorway.
 #[derive(Component)]
 struct BlockadePost;
 
-/// The light in a post's lens, over it: dim while the blockade is down.
+/// The light in a post's lens, or in a sprayer's tank and nozzle, over it:
+/// dim while it's down.
 #[derive(Component)]
 struct BlockadeLens;
 
@@ -346,30 +355,71 @@ struct BlockadeLens;
 #[derive(Component)]
 struct BlockadeField;
 
-/// Seconds it stays raised, beside the field.
+/// Seconds it stays raised, or keeps spraying, beside the field or spray.
 #[derive(Component)]
 struct BlockadeCountdown;
 
+/// An acid sprayer's spray, filling its `spray_zone` while it runs, with the
+/// frames it plays.
+#[derive(Component)]
+struct AcidSpray([Handle<Image>; SPRAY_FRAMES]);
+
+/// The acid pooled on the floor under a running sprayer's spray.
+#[derive(Component)]
+struct AcidPuddle;
+
 fn dress_blockade(add: On<Add<Blockade>>, mut commands: Commands, assets: Res<AssetServer>, blockades: Query<&Blockade>) {
     let Ok(blockade) = blockades.get(add.entity) else { return };
+    let blockade = *blockade;
     let along = blockade.along();
     // From the middle of the doorway out past its end, to the middle of a post.
     let out = TILE + (along * POST_SIZE / 2.0).length();
-    let field = if blockade.vertical { "sprites/kiosk/blockade_field_v.png" } else { "sprites/kiosk/blockade_field.png" };
-    let beside = along.perp() * -BLOCKADE_COUNTDOWN_OFF;
+    let v = if blockade.vertical { "_v" } else { "" };
+    let (post, lens, off) = match blockade.kind {
+        BlockadeKind::Barrier => ("blockade_post", "blockade_lens", BLOCKADE_COUNTDOWN_OFF),
+        // Clear of the spray, so it can be read through it.
+        BlockadeKind::Acid => {
+            let edge = blockade.spray_zone(Vec2::ZERO).half_size().dot(blockade.across());
+            ("acid_post", "acid_glow", edge + ACID_COUNTDOWN_PAST)
+        }
+    };
+    let beside = along.perp() * -off;
     commands.entity(add.entity).insert(Visibility::default()).with_children(|parent| {
-        parent.spawn((
-            BlockadeField,
-            Visibility::Hidden,
-            Sprite { image: assets.load(field), color: Color::NONE, ..default() },
-            Transform::from_xyz(0.0, 0.0, 0.1),
-        ));
+        match blockade.kind {
+            BlockadeKind::Barrier => {
+                parent.spawn((
+                    BlockadeField,
+                    Visibility::Hidden,
+                    Sprite { image: assets.load(format!("sprites/kiosk/blockade_field{v}.png")), color: Color::NONE, ..default() },
+                    Transform::from_xyz(0.0, 0.0, 0.1),
+                ));
+            }
+            BlockadeKind::Acid => {
+                // Drawn over exactly the ground the host burns.
+                let size = blockade.spray_zone(Vec2::ZERO).size();
+                parent.spawn((
+                    AcidPuddle,
+                    Visibility::Hidden,
+                    Sprite { image: assets.load(format!("sprites/kiosk/acid_puddle{v}.png")), color: Color::NONE, ..default() },
+                    Transform::from_xyz(0.0, 0.0, 0.05),
+                ));
+                let frames: [Handle<Image>; SPRAY_FRAMES] =
+                    std::array::from_fn(|i| assets.load(format!("sprites/kiosk/acid_spray{v}_{i}.png")));
+                parent.spawn((
+                    Visibility::Hidden,
+                    Sprite { image: frames[0].clone(), color: Color::NONE, custom_size: Some(size), ..default() },
+                    AcidSpray(frames),
+                    Transform::from_xyz(0.0, 0.0, 0.15),
+                ));
+            }
+        }
         for side in [-1.0, 1.0] {
             let at = (along * out * side).extend(0.2);
-            parent.spawn((BlockadePost, Sprite::from_image(assets.load("sprites/kiosk/blockade_post.png")), Transform::from_translation(at)));
+            let image = assets.load(format!("sprites/kiosk/{post}.png"));
+            parent.spawn((BlockadePost, Sprite::from_image(image), Transform::from_translation(at)));
             parent.spawn((
                 BlockadeLens,
-                Sprite { image: assets.load("sprites/kiosk/blockade_lens.png"), color: Color::NONE, ..default() },
+                Sprite { image: assets.load(format!("sprites/kiosk/{lens}.png")), color: Color::NONE, ..default() },
                 Transform::from_translation(at + Vec3::Z * 0.1),
             ));
         }
@@ -378,15 +428,16 @@ fn dress_blockade(add: On<Add<Blockade>>, mut commands: Commands, assets: Res<As
             Visibility::Hidden,
             Text2d::new(""),
             TextFont::from_font_size(5.0 * PIXEL_SCALE),
-            TextColor(BLOCKADE_COLOR.with_alpha(0.8)),
+            TextColor(blockade.color().with_alpha(0.8)),
             Transform::from_translation(beside.extend(0.4)).with_scale(Vec3::splat(1.0 / PIXEL_SCALE)),
         ));
     });
 }
 
-/// The blockade a Hacker's override would raise were the local pirate to
-/// press Q now, by the host's rule (`kiosk::override_target`): only while
-/// they're a Hacker in play with OVERRIDE ready.
+/// The blocker, of either kind, a Hacker's override would raise or start were
+/// the local pirate to press Q now, by the host's rule
+/// (`kiosk::override_target`): only while they're a Hacker in play with
+/// OVERRIDE ready.
 fn override_aimed(
     player: Option<Single<(&Player, &Health, &Ability, &Transform), With<LocalPlayer>>>,
     aim: &LocalAim,
@@ -401,11 +452,13 @@ fn override_aimed(
     kiosk::override_target(transform.translation.truncate(), aim.target, spots)
 }
 
-/// Down, a blockade is just its two posts with their lenses dim. Raised, the
-/// lenses burn and the field crackles across the doorway, with the seconds
-/// left beside it, blinking out over its last `BLOCKADE_WARN`. The one the
-/// local Hacker's override would raise has its posts lit up and the field
-/// it would throw drawn faintly, so they can see what Q will do.
+/// Down, a blocker is just its two posts with their lenses dim (an acid
+/// sprayer's are nozzles under tanks of acid). Raised, the lenses burn and a
+/// barrier's field crackles across the doorway, with the seconds left beside
+/// it, blinking out over its last `BLOCKADE_WARN`; a sprayer's spray is
+/// `draw_sprays`'. The one the local Hacker's override would start has its
+/// posts lit up and the field it would throw drawn faintly, so they can see
+/// what Q will do.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn draw_blockades(
     time: Res<Time>,
@@ -431,14 +484,15 @@ fn draw_blockades(
     for (parent, mut sprite) in &mut lenses {
         let Ok((entity, blockade, _)) = blockades.get(parent.parent()) else { continue };
         let aimed = aimed == Some(entity);
+        let color = blockade.color();
         sprite.color = match (lit(blockade), aimed) {
             (true, _) => {
                 let heat = if aimed { 0.55 } else { 0.25 };
-                BLOCKADE_COLOR.mix(&Color::WHITE, heat + 0.15 * (t * 7.0).sin())
+                color.mix(&Color::WHITE, heat + 0.15 * (t * 7.0).sin())
             }
-            (false, true) => BLOCKADE_COLOR.mix(&Color::WHITE, 0.3).with_alpha(0.65 + 0.3 * (t * 8.0).sin()),
-            (false, false) if blockade.raised() => BLOCKADE_COLOR.with_alpha(0.4),
-            (false, false) => BLOCKADE_COLOR.with_alpha(0.22),
+            (false, true) => color.mix(&Color::WHITE, 0.3).with_alpha(0.65 + 0.3 * (t * 8.0).sin()),
+            (false, false) if blockade.raised() => color.with_alpha(0.4),
+            (false, false) => color.with_alpha(0.22),
         };
     }
     for (parent, mut sprite, mut visibility) in &mut fields {
@@ -469,6 +523,71 @@ fn draw_blockades(
             if text.0 != left {
                 text.0 = left;
             }
+        }
+    }
+}
+
+/// A running acid sprayer's spray streams out of both nozzles across its
+/// doorway and out over its reach either side, churning and pulsing over the
+/// acid pooled under it; over its last `BLOCKADE_WARN` seconds it thins and
+/// sputters. Stopped, there's neither, but the one the local Hacker's
+/// override would start shows its spray faintly, so they can see what it
+/// would burn.
+#[allow(clippy::type_complexity)]
+fn draw_sprays(
+    time: Res<Time>,
+    aim: Res<LocalAim>,
+    player: Option<Single<(&Player, &Health, &Ability, &Transform), With<LocalPlayer>>>,
+    blockades: Query<(Entity, &Blockade, &Transform)>,
+    mut sprays: Query<(&ChildOf, &AcidSpray, &mut Sprite, &mut Visibility), Without<AcidPuddle>>,
+    mut puddles: Query<(&ChildOf, &mut Sprite, &mut Visibility), With<AcidPuddle>>,
+) {
+    let t = time.elapsed_secs();
+    let aimed = override_aimed(player, &aim, &blockades);
+    // How thick the acid comes: full while it runs, thin and sputtering as it
+    // runs out.
+    let flow = |b: &Blockade| match b.up {
+        0 => 0.0,
+        up if up > BLOCKADE_WARN => 1.0,
+        _ if t % DROP_BLINK < DROP_ON => 0.6,
+        _ => 0.2,
+    };
+    for (parent, spray, mut sprite, mut visibility) in &mut sprays {
+        let Ok((entity, blockade, transform)) = blockades.get(parent.parent()) else { continue };
+        let ghost = !blockade.raised() && aimed == Some(entity);
+        let shown = blockade.raised() || ghost;
+        visibility.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
+        if !shown {
+            continue;
+        }
+        // Staggered by where it stands, so sprayers in view don't stream in
+        // step; mirrored through the doorway every other run of the frames.
+        let at = transform.translation.truncate();
+        let step = (t / SPRAY_FRAME + at.x * 0.37 + at.y * 0.11).rem_euclid(2.0 * SPRAY_FRAMES as f32) as usize;
+        let frame = &spray.0[step % SPRAY_FRAMES];
+        if sprite.image != *frame {
+            sprite.image = frame.clone();
+        }
+        let mirrored = step >= SPRAY_FRAMES;
+        if blockade.vertical {
+            sprite.flip_x = mirrored;
+        } else {
+            sprite.flip_y = mirrored;
+        }
+        sprite.color = if ghost {
+            ACID_COLOR.with_alpha(0.14 + 0.05 * (t * 6.0).sin())
+        } else {
+            let flicker = 0.08 * (t * 13.0).sin() * (t * 5.0).sin();
+            let alpha = (0.72 + 0.12 * (t * 5.0).sin() + flicker) * flow(blockade);
+            ACID_COLOR.mix(&Color::WHITE, 0.1 + 0.08 * (t * 9.0).sin()).with_alpha(alpha)
+        };
+    }
+    for (parent, mut sprite, mut visibility) in &mut puddles {
+        let Ok((_, blockade, _)) = blockades.get(parent.parent()) else { continue };
+        visibility.set_if_neq(if blockade.raised() { Visibility::Inherited } else { Visibility::Hidden });
+        if blockade.raised() {
+            let thick = if blockade.up > BLOCKADE_WARN { 1.0 } else { 0.6 };
+            sprite.color = ACID_COLOR.mix(&Color::BLACK, 0.45).with_alpha((0.42 + 0.06 * (t * 2.0).sin()) * thick);
         }
     }
 }

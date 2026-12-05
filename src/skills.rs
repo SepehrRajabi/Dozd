@@ -29,7 +29,7 @@
 //! on, with nothing to unlock:
 //! - Wide net: a hack takes the guards further from the crosshair.
 //! - Deep freeze: a blackout freezes longer, and burns the frozen guards.
-//! - Deadbolt: a blockade raised by an override holds longer.
+//! - Deadbolt: a blocker started by an override, barrier or acid sprayer, runs longer.
 //!
 //! The Gunner's paths split between their two actives:
 //! - Focus lens: the laser fires longer and kicks less, from the first rank.
@@ -71,7 +71,7 @@ pub enum SkillPath {
     Feedback,
     /// Gunner: with the spare gun, holstered guns reload themselves.
     HotSwap,
-    /// Hacker: a blockade raised by an override holds longer.
+    /// Hacker: a blocker started by an override runs longer.
     Deadbolt,
 }
 
@@ -128,7 +128,7 @@ const HOT_SWAP_RATE: [f32; 8] = [0.35, 0.45, 0.55, 0.65, 0.75, 0.9, 1.05, 1.2];
 
 /// Credits to buy each rank of the deadbolt, first to last.
 const DEADBOLT_COSTS: [u32; 10] = [1200, 1350, 1550, 1750, 2000, 2300, 2600, 2950, 3350, 3800];
-/// Seconds longer a blockade raised by an override holds with each rank.
+/// Seconds longer a blocker started by an override runs with each rank.
 const DEADBOLT_STEP: f32 = 1.2;
 
 /// A Gunner's laser at some rank of the focus lens.
@@ -266,7 +266,7 @@ impl SkillPath {
             Self::FocusLens => "The laser fires longer and kicks less",
             Self::Feedback => "Laser kills extend the beam and cut its cooldown",
             Self::HotSwap => "Guns in the holster reload themselves",
-            Self::Deadbolt => "An override holds its blockade longer",
+            Self::Deadbolt => "An override keeps its blocker running longer",
         }
     }
 
@@ -362,7 +362,7 @@ impl SkillPath {
             Self::HotSwap => ranks.hot_swap().map(|rate| {
                 vec![words("Holstered guns reload at "), stat(format!("{:.0}%", rate * 100.0)), words(" speed")]
             }),
-            Self::Deadbolt => Some(vec![words("An override holds a blockade for "), stat(format!("{:.1}s", ranks.override_life()))]),
+            Self::Deadbolt => Some(vec![words("An override runs a blocker for "), stat(format!("{:.1}s", ranks.override_life()))]),
         }
         .unwrap_or_default()
     }
@@ -455,7 +455,7 @@ impl SkillRanks {
         LaserStats { life: LASER_LIFE + FOCUS_LENS_STEP * rank, kick: 1.0 - FOCUS_LENS_STEADY * rank }
     }
 
-    /// How long a blockade an override raises holds: `OVERRIDE_LIFE`, and
+    /// How long a blocker an override starts runs: `OVERRIDE_LIFE`, and
     /// longer with each rank of the deadbolt.
     pub fn override_life(&self) -> f32 {
         OVERRIDE_LIFE + DEADBOLT_STEP * self.rank(SkillPath::Deadbolt) as f32

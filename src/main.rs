@@ -10,6 +10,7 @@ mod breach_hud;
 mod bubble_view;
 mod challenge;
 mod challenge_hud;
+mod charge_view;
 mod class;
 mod combat;
 mod crew;
@@ -27,6 +28,7 @@ mod mine_view;
 mod ring_view;
 mod mission;
 mod net;
+mod ordnance;
 mod perks;
 mod player;
 mod room;
@@ -175,6 +177,7 @@ impl Plugin for GamePlugins {
             class::ClassPlugin,
             crew::CrewPlugin,
             (vault::VaultPlugin, challenge::ChallengePlugin, breach::BreachPlugin, boss::BossPlugin, stats::StatsPlugin, kiosk::KioskPlugin, trust::TrustPlugin),
+            ordnance::OrdnancePlugin,
         ));
     }
 }
@@ -210,6 +213,7 @@ impl Plugin for ViewPlugins {
                 arc_view::ArcViewPlugin,
                 bubble_view::BubbleViewPlugin,
                 kiosk_view::KioskViewPlugin,
+                charge_view::ChargeViewPlugin,
                 trust::TrustFilesPlugin,
             ),
         ));

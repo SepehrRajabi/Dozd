@@ -11,7 +11,7 @@ use crate::challenge::Challenge;
 use crate::combat::{Health, Noise};
 use crate::deckgen::{self, Layout};
 use crate::enemies::{Enemy, EnemyKind, spawn_enemy};
-use crate::kiosk::{spawn_blockade, spawn_tank, spawn_vending};
+use crate::kiosk::{Blockade, BlockadeKind, spawn_blocker, spawn_tank, spawn_vending};
 use crate::loot::{LootKind, spawn_loot};
 use crate::mission::MissionStatus;
 use crate::net::{NetMode, authority};
@@ -127,9 +127,10 @@ pub enum Walker {
     Guard,
 }
 
-/// Where a blockade stands, in world space and on the grid.
+/// Where a blockade stands, in world space and on the grid, and which kind.
 #[derive(Clone, Copy, Debug)]
 pub struct BlockadeSpot {
+    pub kind: BlockadeKind,
     /// The middle of its two tiles.
     pub centre: Vec2,
     /// Its two tiles share a column: it runs up and down, in a room's left
@@ -597,7 +598,7 @@ fn build_grid(layout: Layout) -> RoomGrid {
     grid.blockades = layout
         .blockades
         .iter()
-        .map(|&[a, b]| BlockadeSpot { centre: (at(a) + at(b)) / 2.0, vertical: a.0 == b.0, tiles: [a, b] })
+        .map(|&(kind, [a, b])| BlockadeSpot { kind, centre: (at(a) + at(b)) / 2.0, vertical: a.0 == b.0, tiles: [a, b] })
         .collect();
     grid.crew_spawn = grid.tile_center(layout.spawn.0, layout.spawn.1);
     // The vault is 2x2 tiles from its top-left one.
@@ -1033,13 +1034,13 @@ fn panel(col: usize, row: usize, salt: u32, weights: &[u32], accent: Option<usiz
 }
 
 /// Places loot, guards, the vault, its gate and its keeper, and the deck's
-/// blockades, down. Host only; everyone else receives them by replication.
+/// blockades, barriers and acid sprayers alike, down. Host only; everyone else receives them by replication.
 fn populate(commands: &mut Commands, grid: &RoomGrid, seed: u32, deck: u8) {
     if let Some(pos) = grid.vault {
         spawn_vault(commands, pos, deck);
     }
     for spot in &grid.blockades {
-        spawn_blockade(commands, spot.centre, spot.vertical, deck);
+        spawn_blocker(commands, Blockade::of(spot.kind, spot.vertical, deck), spot.centre);
     }
     spawn_breach(commands, &grid.gate, deck);
     spawn_keeper(commands, grid.gate.keeper, deck, KeeperKind::pick(seed, deck));
@@ -1166,7 +1167,8 @@ mod tests {
     #[test]
     fn decks_have_their_blockades() {
         let grid = build_grid(deckgen::generate(7, 1, 3));
-        assert_eq!(grid.blockades.len(), 3);
+        let count = |kind| grid.blockades.iter().filter(|spot| spot.kind == kind).count();
+        assert_eq!((count(BlockadeKind::Barrier), count(BlockadeKind::Acid)), (3, 2));
         for spot in &grid.blockades {
             let [a, b] = spot.tiles;
             assert_eq!(spot.centre, (grid.tile_center(a.0, a.1) + grid.tile_center(b.0, b.1)) / 2.0);

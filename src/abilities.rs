@@ -53,7 +53,8 @@ pub enum Active {
     Hack,
     /// Hacker: freezes every guard on the deck for a few seconds.
     Blackout,
-    /// Hacker: raises the blockade nearest the crosshair, without paying for it.
+    /// Hacker: starts the blocker nearest the crosshair (a barrier or an acid
+    /// sprayer), without paying for it.
     Override,
     /// Doctor: wards the crew nearby against all harm.
     Ward,
@@ -167,7 +168,7 @@ impl Active {
             Self::RiotShield => "Q: raise a bulletproof shield",
             Self::Hack => "Q: turn guards near the aim",
             Self::Blackout => "Q: freeze every guard on deck",
-            Self::Override => "Q: raise the blockade aimed at",
+            Self::Override => "Q: start the blocker aimed at",
             Self::Ward => "Q: shield the crew from harm",
             Self::LeechMine => "Q: a mine that heals the crew",
         }

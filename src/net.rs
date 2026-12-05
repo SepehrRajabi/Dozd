@@ -24,6 +24,7 @@ use crate::kiosk::{AntimatterTank, Blockade, VendPick, VendingMachine};
 use crate::loot::LootKind;
 use crate::skills::SkillRanks;
 use crate::mission::MissionStatus;
+use crate::ordnance::Charge;
 use crate::perks::{PerkPickup, Perks};
 use crate::player::{Aim, Dash, Player, Walking};
 use crate::vault::{Looting, Vault};
@@ -419,6 +420,7 @@ impl Plugin for NetPlugin {
             .replicate::<VendPick>()
             .replicate::<AntimatterTank>()
             .replicate::<Blockade>()
+            .replicate::<Charge>()
             .replicate::<Looting>()
             .replicate::<Challenge>()
             .replicate::<Rewards>()

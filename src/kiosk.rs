@@ -7,7 +7,11 @@
 //! across a doorway where a corridor meets a room, is raised for a while with
 //! credits from the haul (or for free by a Hacker's override): until it drops,
 //! no guard of the station's gets through, while pirates, hacked guards and
-//! every shot pass as if it weren't there.
+//! every shot pass as if it weren't there. An acid sprayer stands in a
+//! doorway the same way and is started the same ways, but bars nobody: while
+//! it runs, its spray burns whoever is in it, guards and pirates alike. Guards
+//! march on through and take it; the crew, on either side, has to take it too
+//! to get past.
 //!
 //! Host only, like loot: the view draws them from the replicated components
 //! (see `kiosk_view.rs`).
@@ -23,7 +27,7 @@ use crate::guns::Arsenal;
 use crate::loot::{self, LootKind};
 use crate::net::authority;
 use crate::perks::{self, PerkKind, Perks};
-use crate::player::{Controls, Dash, PirateStatus, Player};
+use crate::player::{self, Controls, Dash, PirateStatus, Player};
 use crate::room::{RoomGrid, TILE, Walker};
 use crate::{GameState, Level};
 
@@ -56,6 +60,23 @@ pub const BLOCKADE_LIFE: f32 = 12.0;
 pub const BLOCKADE_PRICE: u32 = 300;
 /// A blockade's field, its prompts, and a Hacker's override.
 pub const BLOCKADE_COLOR: Color = Color::srgb(1.0, 0.72, 0.25);
+/// Seconds an acid sprayer the crew pays for runs.
+pub const ACID_LIFE: f32 = 10.0;
+/// What starting an acid sprayer costs on the top deck, before `deck_scale`.
+pub const ACID_PRICE: u32 = 450;
+/// The acid, its spray and its prompts.
+pub const ACID_COLOR: Color = Color::srgb(0.6, 1.0, 0.25);
+/// How far the spray reaches out of the doorway on either side.
+pub const ACID_REACH: f32 = 12.0;
+/// Damage a second the spray deals anyone in it, guard or pirate. It comes
+/// as a `Health::jolt`, so it opens no grace period.
+pub const ACID_DPS: f32 = 40.0;
+/// Damage the spray deals anyone stepping into it, once each time: a dash
+/// through still costs something.
+pub const ACID_SPLASH: f32 = 15.0;
+/// Seconds between the sparks of the acid's burn on those in it: steady
+/// enough to read as a burn, without an effect on everyone every frame.
+const ACID_PULSE: f32 = 0.25;
 /// How far from the Hacker an override reaches a blockade.
 pub const OVERRIDE_RANGE: f32 = 220.0;
 /// How close to the crosshair a blockade must be for an override to pick it.
@@ -165,11 +186,24 @@ impl AntimatterTank {
     }
 }
 
-/// A blockade across a doorway two tiles wide, where a corridor meets a room
-/// (see `RoomGrid::blockades`). Its `Transform` is the middle of its two
-/// tiles, which lie half a tile either side of it along the doorway.
+/// What a doorway blocker does once it's started.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum BlockadeKind {
+    /// A field no station guard gets through; everyone else passes.
+    #[default]
+    Barrier,
+    /// An acid spray nobody is stopped by, that burns everyone in it.
+    Acid,
+}
+
+/// A blocker across a doorway two tiles wide, where a corridor meets a room
+/// (see `RoomGrid::blockades`): a barrier or an acid sprayer (`kind`). Its
+/// `Transform` is the middle of its two tiles, which lie half a tile either
+/// side of it along the doorway. "Raised" and `up` mean an acid sprayer is
+/// running, too.
 #[derive(Component, Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 pub struct Blockade {
+    pub kind: BlockadeKind,
     /// Its tiles run up and down, across a doorway in a room's left or right
     /// wall, rather than side to side.
     pub vertical: bool,
@@ -181,8 +215,43 @@ pub struct Blockade {
 }
 
 impl Blockade {
+    /// A barrier, down.
+    #[cfg(test)]
     pub fn new(vertical: bool, deck: u8) -> Self {
-        Self { vertical, up: 0, price: deck_scale(BLOCKADE_PRICE, deck) }
+        Self::of(BlockadeKind::Barrier, vertical, deck)
+    }
+
+    /// A blocker of `kind`, down, priced for `deck`.
+    pub fn of(kind: BlockadeKind, vertical: bool, deck: u8) -> Self {
+        let price = match kind {
+            BlockadeKind::Barrier => BLOCKADE_PRICE,
+            BlockadeKind::Acid => ACID_PRICE,
+        };
+        Self { kind, vertical, up: 0, price: deck_scale(price, deck) }
+    }
+
+    /// Seconds it runs once paid for.
+    pub fn life(&self) -> f32 {
+        match self.kind {
+            BlockadeKind::Barrier => BLOCKADE_LIFE,
+            BlockadeKind::Acid => ACID_LIFE,
+        }
+    }
+
+    /// Its colour: the field's amber or the acid's green.
+    pub fn color(&self) -> Color {
+        match self.kind {
+            BlockadeKind::Barrier => BLOCKADE_COLOR,
+            BlockadeKind::Acid => ACID_COLOR,
+        }
+    }
+
+    /// Where an acid sprayer standing at `at` burns while it runs: its two
+    /// tiles, and `ACID_REACH` out of the doorway on either side. The host
+    /// burns whoever's box overlaps it; the view draws the spray over it.
+    pub fn spray_zone(&self, at: Vec2) -> Rect {
+        let half = self.along() * TILE + self.across() * (TILE / 2.0 + ACID_REACH);
+        Rect::from_center_half_size(at, half.abs())
     }
 
     pub fn raised(&self) -> bool {
@@ -206,15 +275,21 @@ impl Blockade {
     }
 }
 
-/// Host only: raises a blockade (`entity`) for `secs`. One already up stays
-/// up for whichever is longer, what it had left or `secs`. Free: whoever
-/// raises it pays first, if anyone does.
-pub fn raise(commands: &mut Commands, entity: Entity, blockade: &mut Blockade, secs: f32) {
+/// Host only: raises a blockade (`entity`), or starts an acid sprayer, for
+/// `secs`, for the pirate `owner` (`Player::owner`): the acid's hits and
+/// kills go to whoever started it last. One already up stays up for
+/// whichever is longer, what it had left or `secs`. Free: whoever raises it
+/// pays first, if anyone does.
+pub fn raise(commands: &mut Commands, entity: Entity, blockade: &mut Blockade, secs: f32, owner: u64) {
     let up = blockade.up.max(secs.ceil() as u32);
     if blockade.up != up {
         blockade.up = up;
     }
-    commands.entity(entity).entry::<Raised>().and_modify(move |mut left| left.0 = left.0.max(secs)).or_insert(Raised(secs));
+    let mut entity = commands.entity(entity);
+    entity.insert(Starter(owner)).entry::<Raised>().and_modify(move |mut left| left.0 = left.0.max(secs)).or_insert(Raised(secs));
+    if blockade.kind == BlockadeKind::Acid {
+        entity.entry::<Spray>().or_default();
+    }
 }
 
 /// The one of `blockades` (each with where it stands) a Hacker at `pos`
@@ -231,9 +306,15 @@ pub fn override_target<T>(pos: Vec2, aim: Vec2, blockades: impl IntoIterator<Ite
         .map(|(blockade, _)| blockade)
 }
 
-/// Host only: a blockade, down, across the doorway centred on `pos`.
+/// Host only: a barrier, down, across the doorway centred on `pos`.
+#[cfg(test)]
 pub fn spawn_blockade(commands: &mut Commands, pos: Vec2, vertical: bool, deck: u8) {
-    commands.spawn((Level, Replicated, Blockade::new(vertical, deck), Transform::from_translation(pos.extend(3.0))));
+    spawn_blocker(commands, Blockade::new(vertical, deck), pos);
+}
+
+/// Host only: `blockade`, of whatever kind, across the doorway centred on `pos`.
+pub fn spawn_blocker(commands: &mut Commands, blockade: Blockade, pos: Vec2) {
+    commands.spawn((Level, Replicated, blockade, Transform::from_translation(pos.extend(3.0))));
 }
 
 /// Host only: a vending machine at `pos`.
@@ -259,6 +340,7 @@ impl Plugin for KioskPlugin {
                     browse_machines.before(crate::guns::switch_gun),
                     use_fixtures,
                     hold_blockades,
+                    spray_acid,
                     restock_machines,
                     prime_tanks,
                     catch_bursts,
@@ -285,6 +367,21 @@ struct Priming(f32);
 /// only carries them rounded up.
 #[derive(Component)]
 struct Raised(f32);
+
+/// Host only: who last raised a blockade or started an acid sprayer
+/// (`Player::owner`), whom the acid's hits and kills count for.
+#[derive(Component, PartialEq, Debug)]
+struct Starter(u64);
+
+/// Host only: a running acid sprayer's spray. `splashed` are those in it whose
+/// splash has landed, so it lands once each time they step in; one that
+/// didn't (dashing, say) is tried again while they're in it. `since_pulse`
+/// paces the burn's sparks.
+#[derive(Component, Default)]
+struct Spray {
+    splashed: Vec<Entity>,
+    since_pulse: f32,
+}
 
 /// Host only: caught in another container's blast, so it goes off next, set
 /// off by the same pirate (`Player::owner`).
@@ -390,7 +487,7 @@ type Buyer = (
 
 /// A pirate pressing E uses the fixture in reach (`fixture_in_use`): buys the
 /// perk they picked from a ready machine, arms an idle container, or raises a
-/// blockade that's down, if their haul covers it. Anything else, nothing
+/// blockade or starts an acid sprayer that's down, if their haul covers it. Anything else, nothing
 /// happens.
 #[allow(clippy::type_complexity)]
 fn use_fixtures(
@@ -447,18 +544,20 @@ fn use_fixtures(
                     continue;
                 }
                 player.credits -= blockade.price;
-                raise(&mut commands, entity, &mut blockade, BLOCKADE_LIFE);
-                fx(&mut commands, FxKind::Spend(blockade.price), at + SPEND_RISE, 0.0, BLOCKADE_COLOR);
+                let life = blockade.life();
+                raise(&mut commands, entity, &mut blockade, life, player.owner);
+                fx(&mut commands, FxKind::Spend(blockade.price), at + SPEND_RISE, 0.0, blockade.color());
             }
         }
     }
 }
 
-/// Counts raised blockades down, a whole second at a time for the crew to
-/// see, until they drop; keeps the tiles they bar in step on the grid; and
-/// shoves any of the station's guards caught in a doorway as its blockade
-/// goes up out to whichever side they're mostly on (if it's clear; if
-/// neither is, they're left be).
+/// Counts raised blockades and running acid sprayers down, a whole second at
+/// a time for the crew to see, until they drop; keeps the tiles raised
+/// barriers bar in step on the grid; and shoves any of the station's guards
+/// caught in a doorway as its barrier goes up out to whichever side they're
+/// mostly on (if it's clear; if neither is, they're left be). An acid sprayer
+/// bars nobody.
 #[allow(clippy::type_complexity)]
 fn hold_blockades(
     mut commands: Commands,
@@ -476,14 +575,14 @@ fn hold_blockades(
             blockade.up = secs;
         }
         if secs == 0 {
-            commands.entity(entity).remove::<Raised>();
+            commands.entity(entity).remove::<(Raised, Spray)>();
         }
     }
 
     let Some(mut grid) = grid else { return };
     let raised: Vec<(Blockade, [(usize, usize); 2])> = blockades
         .iter()
-        .filter(|(_, blockade, ..)| blockade.raised())
+        .filter(|(_, blockade, ..)| blockade.raised() && blockade.kind == BlockadeKind::Barrier)
         .filter_map(|(_, blockade, transform, _)| {
             let at = transform.translation.truncate();
             // The deck's own spot for it, or wherever it's been put.
@@ -525,6 +624,71 @@ fn hold_blockades(
                 transform.translation.y = spot.y;
             }
         }
+    }
+}
+
+/// A running acid sprayer burns everyone whose box overlaps its spray
+/// (`Blockade::spray_zone`): the station's guards, hacked guards and the crew
+/// alike, `ACID_DPS` a second as jolts, and `ACID_SPLASH` more as each steps
+/// in. Nobody is stopped by it. Hits and kills on the station's guards count
+/// for whoever started it.
+#[allow(clippy::type_complexity)]
+fn spray_acid(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut crew_hits: MessageWriter<CrewHit>,
+    mut sprayers: Query<(&Blockade, &Transform, Option<&Starter>, &mut Spray)>,
+    mut guards: Query<(Entity, &Enemy, &mut Health, &Transform), Without<Player>>,
+    mut pirates: Query<(Entity, &Player, &mut Health, &Transform), Without<Enemy>>,
+) {
+    let dt = time.delta_secs();
+    for (blockade, transform, starter, mut spray) in &mut sprayers {
+        if blockade.kind != BlockadeKind::Acid || !blockade.raised() {
+            continue;
+        }
+        let zone = blockade.spray_zone(transform.translation.truncate());
+        let touches = |rect: Rect| !zone.intersect(rect).is_empty();
+        spray.since_pulse += dt;
+        let pulse = spray.since_pulse >= ACID_PULSE;
+        if pulse {
+            spray.since_pulse -= ACID_PULSE;
+        }
+        let mut splashed = Vec::new();
+        // Burns `health`, standing at `pos`; whether its splash has landed.
+        let mut burn = |entity: Entity, health: &mut Health, pos: Vec2| -> Option<f32> {
+            let fresh = !spray.splashed.contains(&entity);
+            let dealt = health.jolt(ACID_DPS * dt + if fresh { ACID_SPLASH } else { 0.0 });
+            if dealt.is_some() || !fresh {
+                splashed.push(entity);
+            }
+            if fresh && dealt.is_some() {
+                fx(&mut commands, FxKind::Burst, pos, 0.0, ACID_COLOR);
+            } else if pulse && dealt.is_some() {
+                fx(&mut commands, FxKind::Spark, pos, 0.0, ACID_COLOR);
+            }
+            dealt
+        };
+        for (entity, enemy, mut health, transform) in &mut guards {
+            let pos = transform.translation.truncate();
+            if health.is_dead() || !touches(Rect::from_center_half_size(pos, Vec2::splat(enemy.kind().half()))) {
+                continue;
+            }
+            let dealt = burn(entity, &mut health, pos);
+            // A hacked guard is the crew's own: burning it is no hit to anyone's name.
+            if let (Some(dealt), Some(starter)) = (dealt, starter)
+                && !enemy.is_hacked()
+            {
+                crew_hits.write(CrewHit { owner: starter.0, dealt, killed: health.is_dead(), drains: false });
+            }
+        }
+        for (entity, player, mut health, transform) in &mut pirates {
+            let pos = transform.translation.truncate();
+            if player.status != PirateStatus::Active || health.is_dead() || !touches(player::hitbox(pos)) {
+                continue;
+            }
+            burn(entity, &mut health, pos);
+        }
+        spray.splashed = splashed;
     }
 }
 
@@ -717,11 +881,36 @@ mod tests {
             *self.app.world().get::<Blockade>(entity).unwrap()
         }
 
+        /// An acid sprayer, stopped, across a doorway centred on `at`.
+        fn sprayer(&mut self, at: Vec2, vertical: bool) -> Entity {
+            self.spawned::<Blockade>(|commands| spawn_blocker(commands, Blockade::of(BlockadeKind::Acid, vertical, 0), at))
+        }
+
+        /// Starts (or raises) `blocker` for `secs`, for the pirate `owner`,
+        /// as an override would.
+        fn start(&mut self, blocker: Entity, secs: f32, owner: u64) {
+            let world = self.app.world_mut();
+            let mut state = *world.get::<Blockade>(blocker).unwrap();
+            raise(&mut world.commands(), blocker, &mut state, secs, owner);
+            world.flush();
+            world.entity_mut(blocker).insert(state);
+        }
+
+        /// All the shield and hull `entity` has lost.
+        fn taken(&self, entity: Entity) -> f32 {
+            self.app.world().get::<Health>(entity).unwrap().taken
+        }
+
         /// One of the deck's doorways whose blockade, raised, seals the
         /// station's guards on one side off from the other, or doesn't, with
         /// its blockade spawned down. Returns the blockade, its spot, and the
         /// way through it, from the side it's sealed off from.
         fn doorway(&mut self, sealing: bool) -> (Entity, BlockadeSpot, Vec2) {
+            self.doorway_of(BlockadeKind::Barrier, sealing)
+        }
+
+        /// Like `doorway`, with a blocker of `kind` in it.
+        fn doorway_of(&mut self, kind: BlockadeKind, sealing: bool) -> (Entity, BlockadeSpot, Vec2) {
             let spots = self.app.world().resource::<RoomGrid>().blockades.clone();
             let found = spots.iter().find_map(|spot| {
                 let mut grid = self.app.world_mut().resource_mut::<RoomGrid>();
@@ -734,7 +923,7 @@ mod tests {
                 (sealed == sealing).then_some((*spot, across))
             });
             let (spot, across) = found.unwrap_or_else(|| panic!("no doorway that seals: {sealing}"));
-            let entity = self.blockade(spot.centre, spot.vertical);
+            let entity = self.spawned::<Blockade>(|commands| spawn_blocker(commands, Blockade::of(kind, spot.vertical, 0), spot.centre));
             (entity, spot, across)
         }
 
@@ -1234,16 +1423,18 @@ mod tests {
         let world = deck.app.world_mut();
         let mut commands = world.commands();
         let mut state = Blockade::new(false, 0);
-        raise(&mut commands, blockade, &mut state, 5.0);
-        raise(&mut commands, blockade, &mut state, 3.0);
+        raise(&mut commands, blockade, &mut state, 5.0, HOST_ID);
+        raise(&mut commands, blockade, &mut state, 3.0, HOST_ID + 1);
         world.flush();
         world.entity_mut(blockade).insert(state);
         assert_eq!(state.up, 5);
         assert_eq!(world.get::<Raised>(blockade).unwrap().0, 5.0, "the longer");
+        assert_eq!(world.get::<Starter>(blockade), Some(&Starter(HOST_ID + 1)), "the latest starter's");
         let mut commands = world.commands();
-        raise(&mut commands, blockade, &mut state, 9.0);
+        raise(&mut commands, blockade, &mut state, 9.0, HOST_ID);
         world.flush();
         assert_eq!((state.up, world.get::<Raised>(blockade).unwrap().0), (9, 9.0));
+        assert_eq!(world.get::<Starter>(blockade), Some(&Starter(HOST_ID)));
     }
 
     #[test]
@@ -1324,6 +1515,198 @@ mod tests {
             deck.app.update();
             assert_eq!(deck.pos(turned), spot.centre);
         }
+    }
+
+    #[test]
+    fn paying_starts_an_acid_sprayer_for_its_own_time() {
+        let mut deck = Deck::new(1);
+        let sprayer = deck.sprayer(deck.at + Vec2::X * 10.0, false);
+        let pirate = deck.pirates()[0];
+        deck.press(pirate);
+        deck.app.update();
+        assert_eq!(deck.credits(pirate), 10_000 - deck_scale(ACID_PRICE, 0));
+        assert_eq!(deck.blockade_state(sprayer).up, ACID_LIFE.ceil() as u32);
+        assert_eq!(deck.app.world().get::<Starter>(sprayer), Some(&Starter(HOST_ID)));
+        assert!(deck.app.world().resource::<RoomGrid>().barred_tiles().is_empty(), "it bars nobody");
+        // Out of the spray, to see it through.
+        deck.put(pirate, deck.at - Vec2::X * 40.0);
+        deck.run(ACID_LIFE - 0.5);
+        assert!(deck.blockade_state(sprayer).raised());
+        deck.run(0.6);
+        assert!(!deck.blockade_state(sprayer).raised(), "stopped in its time");
+        assert!(deck.app.world().get::<Spray>(sprayer).is_none());
+    }
+
+    #[test]
+    fn a_station_guard_walks_straight_through_a_running_sprayer_and_burns() {
+        let mut deck = Deck::new(1);
+        deck.ward();
+        let (sprayer, spot, across) = deck.doorway_of(BlockadeKind::Acid, true);
+        let pirate = deck.pirates()[0];
+        // A Stalker on one side, hunting the pirate on the other.
+        deck.put(pirate, spot.centre + across * 4.0 * TILE);
+        let guard = deck.hunter(EnemyKind::Stalker, spot.centre - across * 2.0 * TILE);
+        let mut health = deck.app.world_mut().get_mut::<Health>(guard).unwrap();
+        (health.current, health.max, health.shield) = (100_000.0, 100_000.0, 0.0);
+        deck.press_raise(sprayer);
+        let world = deck.app.world();
+        let (grid, field) = (world.resource::<RoomGrid>(), world.resource::<FlowField>());
+        assert!(grid.barred_tiles().is_empty(), "nothing barred");
+        assert!(field.step(grid, spot.centre - across * 2.0 * TILE).is_some(), "the guards' paths go straight through");
+
+        let zone = deck.blockade_state(sprayer).spray_zone(spot.centre);
+        let half = Vec2::splat(EnemyKind::Stalker.half());
+        let (mut inside, mut furthest) = (0, f32::MIN);
+        for _ in 0..(3.0 / DT) as usize {
+            let before = deck.pos(guard);
+            deck.app.update();
+            // Burnt where it stood as the spray went, before or after it moved.
+            let caught = [before, deck.pos(guard)].map(|at| !zone.intersect(Rect::from_center_half_size(at, half)).is_empty());
+            inside += usize::from(caught[0] || caught[1]);
+            furthest = furthest.max((deck.pos(guard) - spot.centre).dot(across));
+        }
+        assert!(deck.blockade_state(sprayer).raised());
+        assert!(furthest > TILE, "came through: {furthest}");
+        assert!(inside > 0);
+        let taken = deck.taken(guard);
+        let most = ACID_SPLASH + ACID_DPS * DT * inside as f32;
+        assert!(taken > ACID_SPLASH && taken <= most + 0.01 && taken >= most - 2.0 * ACID_DPS * DT, "took {taken} over {inside} frames");
+    }
+
+    #[test]
+    fn a_pirate_in_the_spray_burns_and_one_beside_it_doesnt() {
+        let mut deck = Deck::new(2);
+        let [inside, beside] = deck.pirates()[..] else { panic!("two pirates") };
+        let sprayer = deck.sprayer(deck.at, false);
+        let (out, back) = (deck.at + Vec2::Y * (TILE / 2.0 + ACID_REACH + 15.0), deck.at);
+        deck.put(beside, out);
+        deck.start(sprayer, ACID_LIFE, HOST_ID);
+        deck.run(1.0);
+        let near = |taken: f32, want: f32| (taken - want).abs() <= 1.5 * ACID_DPS * DT;
+        let taken = deck.taken(inside);
+        assert!(near(taken, ACID_SPLASH + ACID_DPS), "took {taken}");
+        assert_eq!(deck.taken(beside), 0.0, "beside it");
+
+        // Standing in it, the splash doesn't come again.
+        deck.run(0.5);
+        let taken = deck.taken(inside);
+        assert!(near(taken, ACID_SPLASH + ACID_DPS * 1.5), "took {taken}");
+        // Out of it, nothing; back in, the splash again.
+        deck.put(inside, out);
+        deck.run(0.5);
+        assert_eq!(deck.taken(inside), taken);
+        deck.put(inside, back);
+        deck.run(0.5);
+        let again = deck.taken(inside) - taken;
+        assert!(near(again, ACID_SPLASH + ACID_DPS * 0.5), "took {again} stepping back in");
+    }
+
+    #[test]
+    fn a_pirate_dashing_through_a_sprayer_is_let_through_but_still_splashed() {
+        let mut deck = Deck::new(1);
+        let (sprayer, spot, across) = deck.doorway_of(BlockadeKind::Acid, true);
+        let pirate = deck.pirates()[0];
+        deck.put(pirate, spot.centre - across * 2.0 * TILE);
+        deck.start(sprayer, ACID_LIFE, HOST_ID);
+        deck.app.world_mut().get_mut::<Controls>(pirate).unwrap().apply(&PlayerInput { movement: across, dash: true, ..default() });
+        deck.app.update();
+        deck.app.world_mut().get_mut::<Controls>(pirate).unwrap().apply(&PlayerInput { movement: across, ..default() });
+        deck.run(0.5);
+        deck.app.world_mut().get_mut::<Controls>(pirate).unwrap().apply(&PlayerInput::default());
+        assert!((deck.pos(pirate) - spot.centre).dot(across) > TILE, "through");
+        let taken = deck.taken(pirate);
+        assert!((ACID_SPLASH..ACID_SPLASH + ACID_DPS * 0.3).contains(&taken), "took {taken}");
+    }
+
+    /// Crew hits seen so far, in full.
+    #[derive(Resource, Default)]
+    struct HitsSeen(Vec<CrewHit>);
+
+    #[test]
+    fn a_guard_the_acid_kills_counts_for_whoever_started_it() {
+        let mut deck = Deck::new(2);
+        deck.app
+            .init_resource::<HitsSeen>()
+            .add_systems(Update, |mut hits: MessageReader<CrewHit>, mut seen: ResMut<HitsSeen>| seen.0.extend(hits.read().copied()));
+        let at = deck.at + Vec2::X * 60.0;
+        let sprayer = deck.sprayer(at, false);
+        let guard = deck.guard(at);
+        deck.app.world_mut().get_mut::<Health>(guard).unwrap().current = 10.0;
+        let turned = deck.guard(at + Vec2::X * 8.0);
+        deck.app.world_mut().get_mut::<Enemy>(turned).unwrap().hack();
+        // Started by one, then the other: the latest owns it.
+        deck.start(sprayer, ACID_LIFE, HOST_ID);
+        deck.start(sprayer, ACID_LIFE, HOST_ID + 1);
+        deck.run(0.5);
+        assert!(deck.app.world().get::<Enemy>(guard).is_none(), "burnt to death");
+        assert!(deck.hurt(turned), "a hacked guard burns too");
+        let hits = &deck.app.world().resource::<HitsSeen>().0;
+        assert!(hits.iter().all(|hit| hit.owner == HOST_ID + 1 && !hit.drains), "{hits:?}");
+        assert_eq!(hits.iter().filter(|hit| hit.killed).count(), 1, "{hits:?}");
+        let dealt: f32 = hits.iter().map(|hit| hit.dealt).sum();
+        assert!((dealt - 10.0).abs() < 1e-3, "only the station guard's: {dealt}");
+    }
+
+    #[test]
+    fn a_stopped_sprayer_hurts_nobody() {
+        let mut deck = Deck::new(1);
+        let pirate = deck.pirates()[0];
+        let sprayer = deck.sprayer(deck.at, false);
+        let guard = deck.guard(deck.at + Vec2::X * 8.0);
+        deck.run(0.5);
+        assert_eq!((deck.taken(pirate), deck.taken(guard)), (0.0, 0.0), "never started");
+        deck.start(sprayer, ACID_LIFE, HOST_ID);
+        deck.run(0.5);
+        assert!(deck.taken(pirate) > 0.0 && deck.taken(guard) > 0.0);
+        // Run out.
+        deck.app.world_mut().get_mut::<Raised>(sprayer).unwrap().0 = 0.0;
+        deck.app.update();
+        let taken = (deck.taken(pirate), deck.taken(guard));
+        deck.run(0.5);
+        assert_eq!((deck.taken(pirate), deck.taken(guard)), taken, "stopped");
+        assert!(!deck.blockade_state(sprayer).raised());
+    }
+
+    #[test]
+    fn a_pirate_left_in_the_acid_dies_like_any_other() {
+        let mut deck = Deck::new(1);
+        let pirate = deck.pirates()[0];
+        let sprayer = deck.sprayer(deck.at, false);
+        deck.start(sprayer, ACID_LIFE, HOST_ID);
+        deck.run(ACID_LIFE - 1.0);
+        assert!(deck.app.world().get::<Health>(pirate).unwrap().is_dead());
+        assert_eq!(*deck.app.world().resource::<State<GameState>>().get(), GameState::Over, "the crew is wiped out");
+    }
+
+    #[test]
+    fn a_warded_pirate_takes_nothing_from_the_acid() {
+        let mut deck = Deck::new(1);
+        deck.ward();
+        let pirate = deck.pirates()[0];
+        let sprayer = deck.sprayer(deck.at, true);
+        deck.start(sprayer, ACID_LIFE, HOST_ID);
+        deck.run(1.0);
+        assert_eq!(deck.taken(pirate), 0.0);
+        // The ward gone, standing in it, the splash lands then.
+        deck.app.world_mut().get_mut::<Health>(pirate).unwrap().warded = 0.0;
+        deck.run(0.5);
+        let taken = deck.taken(pirate);
+        assert!((taken - ACID_SPLASH - ACID_DPS * 0.5).abs() <= 1.5 * ACID_DPS * DT, "took {taken}");
+    }
+
+    #[test]
+    fn a_running_sprayer_bars_nothing_beside_a_raised_barrier() {
+        let mut deck = Deck::new(1);
+        let barrier = deck.blockade(deck.at + Vec2::X * 40.0, false);
+        let sprayer = deck.sprayer(deck.at - Vec2::X * 40.0, false);
+        deck.start(barrier, BLOCKADE_LIFE, HOST_ID);
+        deck.start(sprayer, ACID_LIFE, HOST_ID);
+        deck.app.update();
+        let grid = deck.app.world().resource::<RoomGrid>();
+        let tiles = |entity| deck.blockade_state(entity).tiles(deck.pos(entity)).map(|p| grid.tile_of(p).unwrap());
+        assert!(tiles(barrier).iter().all(|&(c, r)| grid.is_barred(c, r)));
+        assert!(tiles(sprayer).iter().all(|&(c, r)| !grid.is_barred(c, r)));
+        assert_eq!(grid.barred_tiles().len(), 2);
     }
 
     impl Deck {

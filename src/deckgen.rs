@@ -3,11 +3,14 @@
 //! behind a single gate ('G'), the only way in. Vending machines ('m') and
 //! anti-matter containers ('a') go in last, from a stream of their own, so the
 //! rest of a deck is the same with or without them; then the doorways that get
-//! a blockade, from another stream, without changing a tile. Deterministic
-//! integer maths only, so every machine builds the same deck from `(seed, deck)`.
+//! a blockade, barriers first and then acid sprayers, from another stream,
+//! without changing a tile. Deterministic integer maths only, so every machine
+//! builds the same deck from `(seed, deck)`.
 
 use std::cmp::Reverse;
 use std::collections::VecDeque;
+
+use crate::kiosk::BlockadeKind;
 
 pub const COLS: usize = 64;
 pub const ROWS: usize = 44;
@@ -32,10 +35,11 @@ pub struct Layout {
     /// Where the vault's keeper waits: across the vault from the gate, so the
     /// crew is let in at a distance from it.
     pub keeper: (usize, usize),
-    /// Doorways that get a blockade: each the two open tiles side by side in
-    /// a room's wall where a corridor meets it (see `doorways`). The tiles
-    /// stay as they are; a blockade only bars them while it's raised.
-    pub blockades: Vec<[(usize, usize); 2]>,
+    /// Doorways that get a blockade, and which kind: each the two open tiles
+    /// side by side in a room's wall where a corridor meets it (see
+    /// `doorways`). The tiles stay as they are; a barrier only bars them while
+    /// it's raised, and an acid sprayer never does.
+    pub blockades: Vec<(BlockadeKind, [(usize, usize); 2])>,
 }
 
 /// xorshift; `Rng` in main uses floats, which we avoid here.
@@ -120,8 +124,9 @@ fn loot_table(deck: u8) -> &'static [(char, u32)] {
     }
 }
 
-/// Drones thin out and wardens, brutes, heralds and conductors take over the deeper you go.
-fn guard_table(deck: u8) -> [(char, u32); 6] {
+/// Drones thin out and wardens, brutes, heralds and conductors take over the
+/// deeper you go. Tanks turn up from the second deck on, rarer than brutes.
+fn guard_table(deck: u8) -> [(char, u32); 7] {
     let deck = deck as u32;
     [
         ('d', 5u32.saturating_sub(deck).max(1)),
@@ -130,6 +135,7 @@ fn guard_table(deck: u8) -> [(char, u32); 6] {
         ('b', 1 + deck),
         ('g', 1 + deck),
         ('z', 1 + deck),
+        ('t', deck.min(1) + deck / 2),
     ]
 }
 
@@ -321,11 +327,18 @@ fn place_fixtures(rng: &mut Gen, tiles: &mut [Vec<char>], rooms: &[Rect], deck: 
 }
 
 /// Up to `2 + deck` of `rooms`' doorways (never the vault room's: pass the
-/// rest), picked at random, each once.
-fn place_blockades(rng: &mut Gen, tiles: &[Vec<char>], rooms: &[Rect], deck: u8) -> Vec<[(usize, usize); 2]> {
+/// rest) for barriers, then up to `1 + deck` of those left for acid sprayers,
+/// picked at random, each once. The barriers come first so they're the same
+/// as before there were sprayers.
+fn place_blockades(rng: &mut Gen, tiles: &[Vec<char>], rooms: &[Rect], deck: u8) -> Vec<(BlockadeKind, [(usize, usize); 2])> {
     let mut doors: Vec<[(usize, usize); 2]> = rooms.iter().flat_map(|room| doorways(tiles, room)).collect();
-    let want = (2 + deck as usize).min(doors.len());
-    (0..want).map(|_| doors.swap_remove(rng.range(0, doors.len() - 1))).collect()
+    let mut placed = Vec::new();
+    for (kind, count) in [(BlockadeKind::Barrier, 2 + deck as usize), (BlockadeKind::Acid, 1 + deck as usize)] {
+        for _ in 0..count.min(doors.len()) {
+            placed.push((kind, doors.swap_remove(rng.range(0, doors.len() - 1))));
+        }
+    }
+    placed
 }
 
 /// Where corridors meet `room`: along each side of its wall ring (corners
@@ -891,7 +904,7 @@ mod tests {
 
     #[test]
     fn blockades_stand_in_doorways_where_corridors_meet_rooms() {
-        let mut short = 0;
+        let (mut short, mut no_acid) = (0, 0);
         for decks in [1, 3] {
             for seed in 1..400 {
                 for deck in 0..decks {
@@ -900,12 +913,19 @@ mod tests {
                     let tiles = &layout.tiles;
                     let at = |(x, y): (usize, usize)| tiles[y][x];
                     let doors: usize = rooms[1..].iter().map(|room| doorways(tiles, room).len()).sum();
-                    let want = 2 + deck as usize;
-                    assert_eq!(layout.blockades.len(), want.min(doors), "seed {seed} deck {deck}/{decks}: {doors} doorways");
-                    short += usize::from(doors < want);
-                    for (i, &[a, b]) in layout.blockades.iter().enumerate() {
+                    let (barriers, sprayers) = (2 + deck as usize, 1 + deck as usize);
+                    let want = barriers.min(doors) + sprayers.min(doors.saturating_sub(barriers));
+                    assert_eq!(layout.blockades.len(), want, "seed {seed} deck {deck}/{decks}: {doors} doorways");
+                    // Barriers first, then sprayers.
+                    let kinds: Vec<BlockadeKind> = layout.blockades.iter().map(|&(kind, _)| kind).collect();
+                    let first = barriers.min(doors);
+                    assert!(kinds[..first].iter().all(|&k| k == BlockadeKind::Barrier), "seed {seed} deck {deck}/{decks}: {kinds:?}");
+                    assert!(kinds[first..].iter().all(|&k| k == BlockadeKind::Acid), "seed {seed} deck {deck}/{decks}: {kinds:?}");
+                    short += usize::from(doors < barriers);
+                    no_acid += usize::from(doors <= barriers);
+                    for (i, &(_, [a, b])) in layout.blockades.iter().enumerate() {
                         let msg = format!("seed {seed} deck {deck}/{decks}: blockade {a:?} {b:?}");
-                        assert!(!layout.blockades[..i].iter().any(|other| other.contains(&a) || other.contains(&b)), "{msg} twice");
+                        assert!(!layout.blockades[..i].iter().any(|(_, other)| other.contains(&a) || other.contains(&b)), "{msg} twice");
                         assert!(is_open(at(a)) && is_open(at(b)) && at(a) != 'G' && at(b) != 'G', "{msg} not open");
                         // Side by side, in the wall ring of a room besides the vault's.
                         assert_eq!(a.0.abs_diff(b.0) + a.1.abs_diff(b.1), 1, "{msg} apart");
@@ -939,6 +959,34 @@ mod tests {
         }
         // Most decks have doorways enough.
         assert!(short < 100, "{short} decks short of doorways");
+        assert!(no_acid < 200, "{no_acid} decks without a sprayer");
+    }
+
+    #[test]
+    fn sprayers_leave_the_barriers_as_they_were() {
+        for seed in 1..300 {
+            for deck in 0..3 {
+                let Draft { rooms, attempt, .. } = draft(seed, deck, 3);
+                let full = generate(seed, deck, 3);
+                // The barriers picked just as they were before there were sprayers.
+                let mut rng = Gen::new(seed ^ BLOCKADE_SALT, deck, attempt);
+                let mut doors: Vec<[(usize, usize); 2]> = rooms[1..].iter().flat_map(|room| doorways(&full.tiles, room)).collect();
+                let want = (2 + deck as usize).min(doors.len());
+                let before: Vec<[(usize, usize); 2]> = (0..want).map(|_| doors.swap_remove(rng.range(0, doors.len() - 1))).collect();
+                let barriers: Vec<[(usize, usize); 2]> =
+                    full.blockades.iter().filter(|(kind, _)| *kind == BlockadeKind::Barrier).map(|&(_, tiles)| tiles).collect();
+                assert_eq!(barriers, before, "seed {seed} deck {deck}");
+            }
+        }
+    }
+
+    #[test]
+    fn decks_have_more_sprayers_the_deeper_they_go() {
+        let sprayers = |deck: u8| -> usize {
+            (1..100).map(|seed| generate(seed, deck, 3).blockades.iter().filter(|(kind, _)| *kind == BlockadeKind::Acid).count()).sum()
+        };
+        let counts = [sprayers(0), sprayers(1), sprayers(2)];
+        assert!(counts[0] > 0 && counts[0] < counts[1] && counts[1] < counts[2], "{counts:?}");
     }
 
     #[test]
@@ -964,6 +1012,27 @@ mod tests {
             assert_eq!(generate(42, deck, 3).blockades, generate(42, deck, 3).blockades);
         }
         assert!((1..20).any(|seed| generate(seed, 1, 3).blockades != generate(seed + 1, 1, 3).blockades));
+    }
+
+    #[test]
+    fn tanks_turn_up_only_from_the_second_deck_on() {
+        let tanks = |seed: u32, deck: u8| generate(seed, deck, 3).tiles.iter().flatten().filter(|&&t| t == 't').count();
+        let mut deeper = [0; 3];
+        for seed in 1..200 {
+            for (deck, count) in deeper.iter_mut().enumerate() {
+                let found = tanks(seed, deck as u8);
+                assert_eq!(found, tanks(seed, deck as u8), "seed {seed} deck {deck}: the same every time");
+                *count += found;
+            }
+        }
+        assert_eq!(deeper[0], 0, "never on the first deck");
+        assert!(deeper[1] > 0 && deeper[2] > deeper[1], "{deeper:?}");
+        // Rarer than brutes, deck for deck.
+        for deck in 1..3 {
+            let table = guard_table(deck);
+            let weight = |c: char| table.iter().find(|(k, _)| *k == c).map_or(0, |(_, w)| *w);
+            assert!(weight('t') > 0 && weight('t') < weight('b'), "deck {deck}");
+        }
     }
 
     #[test]
