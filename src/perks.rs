@@ -24,6 +24,10 @@ const SHOCK_COLOR: Color = Color::srgb(0.55, 0.88, 1.0);
 const SHOCK_STUN: f32 = 1.2;
 /// How long an instant perk stays listed in the HUD.
 const INSTANT_SHOW: f32 = 2.0;
+/// Hull a second a lasting Nano Patch mends.
+pub const NANO_REGEN: f32 = 3.0;
+/// Seconds between the magazines of spare rounds a lasting Resupply adds.
+pub const TRICKLE: f32 = 12.0;
 
 pub struct PerksPlugin;
 
@@ -31,7 +35,7 @@ impl Plugin for PerksPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             Update,
-            (pick_up_perks, tick_perks, shock_enemies)
+            (pick_up_perks, tick_perks, lasting_perks, shock_enemies)
                 .chain()
                 .run_if(in_state(GameState::Playing))
                 .run_if(authority),
@@ -68,6 +72,9 @@ pub enum PerkKind {
 
 impl PerkKind {
     pub const ALL: [PerkKind; 6] = [Self::Overdrive, Self::NanoPatch, Self::ShockField, Self::Cloak, Self::Recharge, Self::Resupply];
+    /// The perks a lucky box can give for the rest of the run: all but Cloak,
+    /// which the first shot gives away, so it can't last.
+    pub const LASTING: [PerkKind; 5] = [Self::Overdrive, Self::NanoPatch, Self::ShockField, Self::Recharge, Self::Resupply];
 
     pub fn from_char(c: char) -> Option<Self> {
         Some(match c {
@@ -112,6 +119,19 @@ impl PerkKind {
             Self::Cloak => "unseen until you fire",
             Self::Recharge => "ability ready again",
             Self::Resupply => "all ammo refilled",
+        }
+    }
+
+    /// What it does when a lucky box gives it for the rest of the run. Never
+    /// for a Cloak, which isn't one of `LASTING`: it keeps its usual effect.
+    pub fn lasting_effect(self) -> &'static str {
+        match self {
+            Self::Overdrive => "infinite ammo in one gun",
+            Self::NanoPatch => "hull mends itself",
+            Self::ShockField => "stuns enemies near you",
+            Self::Cloak => self.effect(),
+            Self::Recharge => "ability recharges twice as fast",
+            Self::Resupply => "spare rounds trickle in",
         }
     }
 
@@ -169,8 +189,12 @@ pub struct PerkPickup(pub PerkKind);
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 pub struct ActivePerk {
     pub kind: PerkKind,
+    /// Seconds left; a lasting perk's never tick down.
     pub left: f32,
     pub total: f32,
+    /// From a survival lucky box: lasts the rest of the run, falling and all.
+    #[serde(default)]
+    pub lasting: bool,
 }
 
 /// A pirate's running perks. Picking up one they already have restarts it.
@@ -182,20 +206,41 @@ impl Perks {
         self.0.iter().any(|p| p.kind == kind)
     }
 
+    /// Whether `kind` lasts the rest of the run.
+    pub fn lasting(&self, kind: PerkKind) -> bool {
+        self.0.iter().any(|p| p.kind == kind && p.lasting)
+    }
+
     fn get(&self, kind: PerkKind) -> Option<&ActivePerk> {
         self.0.iter().find(|p| p.kind == kind)
     }
 
+    /// Starts `kind` for its usual time. One that lasts the run already
+    /// stays as it is.
     fn start(&mut self, kind: PerkKind) {
+        if self.lasting(kind) {
+            return;
+        }
         let total = kind.duration().unwrap_or(INSTANT_SHOW);
         self.end(kind);
-        self.0.push(ActivePerk { kind, left: total, total });
+        self.0.push(ActivePerk { kind, left: total, total, lasting: false });
+    }
+
+    /// Makes `kind` last the rest of the run, running already or not.
+    fn start_lasting(&mut self, kind: PerkKind) {
+        let total = kind.duration().unwrap_or(INSTANT_SHOW);
+        self.end(kind);
+        self.0.push(ActivePerk { kind, left: total, total, lasting: true });
     }
 
     pub fn end(&mut self, kind: PerkKind) {
         self.0.retain(|p| p.kind != kind);
     }
 }
+
+/// Host only: when a pirate's lasting Resupply next adds spare rounds.
+#[derive(Component)]
+struct Trickle(f32);
 
 #[derive(Component)]
 struct PickupSprite {
@@ -214,6 +259,11 @@ struct PerkTime(PerkKind);
 
 #[derive(Component)]
 struct PerkFill(PerkKind);
+
+/// A perk's effect line in the HUD, which says what it does for the run when
+/// it lasts.
+#[derive(Component)]
+struct PerkEffect(PerkKind);
 
 pub fn spawn_pickup(commands: &mut Commands, kind: PerkKind, pos: Vec2) {
     commands.spawn((Level, Replicated, PerkPickup(kind), Transform::from_translation(pos.extend(5.0))));
@@ -288,6 +338,25 @@ fn pick_up_perks(
 /// Gives a pirate `kind`, however they came by it: picked up or bought.
 pub fn grant(kind: PerkKind, perks: &mut Perks, health: &mut Health, dash: &mut Dash, arsenal: &mut Arsenal, ability: &mut Ability) {
     perks.start(kind);
+    apply(kind, health, dash, arsenal, ability);
+}
+
+/// Gives a pirate `kind` for the rest of the run (a survival lucky box's
+/// prize): its instant effect once, as `grant` would, and then whatever it
+/// keeps doing (see `lasting_perks`). One already running as a timed perk
+/// is made lasting.
+pub fn grant_lasting(kind: PerkKind, perks: &mut Perks, health: &mut Health, dash: &mut Dash, arsenal: &mut Arsenal, ability: &mut Ability) {
+    // A Cloak can't last (see `PerkKind::LASTING`): it runs its usual time.
+    if !PerkKind::LASTING.contains(&kind) {
+        grant(kind, perks, health, dash, arsenal, ability);
+        return;
+    }
+    perks.start_lasting(kind);
+    apply(kind, health, dash, arsenal, ability);
+}
+
+/// What `kind` does the moment it's had.
+fn apply(kind: PerkKind, health: &mut Health, dash: &mut Dash, arsenal: &mut Arsenal, ability: &mut Ability) {
     match kind {
         PerkKind::Overdrive => arsenal.refill(),
         PerkKind::NanoPatch => {
@@ -304,32 +373,77 @@ pub fn grant(kind: PerkKind, perks: &mut Perks, health: &mut Health, dash: &mut 
     }
 }
 
+/// Counts timed perks down, and a put-off lasting one back. Only touches a
+/// pirate's perks when something is counting, as any write resends them.
 fn tick_perks(time: Res<Time>, mut perks: Query<(&mut Perks, &Health, &Player)>) {
     let dt = time.delta_secs();
     for (mut perks, health, player) in &mut perks {
         if perks.0.is_empty() {
             continue;
         }
-        // Dying or leaving the heist ends everything.
+        // Dying or leaving the heist ends everything but what lasts the run.
         if health.is_dead() || player.status != PirateStatus::Active {
-            perks.0.clear();
+            if perks.0.iter().any(|p| !p.lasting) {
+                perks.0.retain(|p| p.lasting);
+            }
             continue;
         }
-        for perk in &mut perks.0 {
+        if perks.0.iter().all(|p| p.lasting) {
+            continue;
+        }
+        for perk in perks.0.iter_mut().filter(|p| !p.lasting) {
             perk.left -= dt;
         }
-        perks.0.retain(|p| p.left > 0.0);
+        perks.0.retain(|p| p.lasting || p.left > 0.0);
+    }
+}
+
+/// What lasting perks keep doing while their pirate is up: a Nano Patch
+/// mends hull, `NANO_REGEN` a second, and a Resupply adds a magazine of
+/// spare rounds to every limited gun every `TRICKLE` seconds. (Overdrive and
+/// Shock Field work through `Perks::has` as ever; Recharge speeds
+/// the ability's cooldown in `class.rs`.)
+fn lasting_perks(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut players: Query<(Entity, &Player, &Perks, &mut Health, &mut Arsenal, Option<&mut Trickle>)>,
+) {
+    let dt = time.delta_secs();
+    for (entity, player, perks, mut health, mut arsenal, trickle) in &mut players {
+        if health.is_dead() || player.status != PirateStatus::Active {
+            continue;
+        }
+        if perks.lasting(PerkKind::NanoPatch) && health.current < health.max {
+            health.heal(NANO_REGEN * dt);
+        }
+        if !perks.lasting(PerkKind::Resupply) {
+            continue;
+        }
+        let Some(mut trickle) = trickle else {
+            commands.entity(entity).insert(Trickle(TRICKLE));
+            continue;
+        };
+        trickle.0 -= dt;
+        if trickle.0 > 0.0 {
+            continue;
+        }
+        trickle.0 += TRICKLE;
+        let kinds: Vec<_> = arsenal.limited_guns().filter(|&kind| arsenal.needs_ammo_for(kind)).collect();
+        for kind in kinds {
+            arsenal.add_ammo_for(kind);
+        }
     }
 }
 
 fn shock_enemies(
-    players: Query<(&Transform, &Perks)>,
+    players: Query<(&Transform, &Perks, &Health)>,
     mut enemies: Query<(&mut Enemy, &Transform), Without<Perks>>,
 ) {
+    // A lasting field stays with a fallen pirate, but does nothing while they're down.
     let fields: Vec<Vec2> = players
         .iter()
-        .filter(|(_, perks)| perks.has(PerkKind::ShockField))
-        .map(|(t, _)| t.translation.truncate())
+        .filter(|(_, perks, health)| perks.has(PerkKind::ShockField) && !health.is_dead())
+        .map(|(t, ..)| t.translation.truncate())
         .collect();
     if fields.is_empty() {
         return;
@@ -419,6 +533,7 @@ fn spawn_perk_hud(mut commands: Commands, assets: Res<AssetServer>, slots: Query
                                 ));
                             });
                             info.spawn((
+                                PerkEffect(kind),
                                 Text::new(kind.effect()),
                                 TextFont::from_font_size(11.0),
                                 TextColor(Color::srgba(0.85, 0.9, 1.0, 0.7)),
@@ -434,7 +549,8 @@ fn update_perk_hud(
     time: Res<Time>,
     perks: Option<Single<&Perks, With<LocalPlayer>>>,
     mut rows: Query<(&PerkRow, &mut Node)>,
-    mut times: Query<(&PerkTime, &mut Text, &mut TextColor)>,
+    mut times: Query<(&PerkTime, &mut Text, &mut TextColor), Without<PerkEffect>>,
+    mut effects: Query<(&PerkEffect, &mut Text), Without<PerkTime>>,
     mut fills: Query<(&PerkFill, &mut Meter)>,
 ) {
     let active = |kind| perks.as_ref().and_then(|p| p.get(kind)).copied();
@@ -447,7 +563,9 @@ fn update_perk_hud(
     let blink = (time.elapsed_secs() * 8.0).sin() > 0.0;
     for (tag, mut text, mut color) in &mut times {
         let Some(perk) = active(tag.0) else { continue };
-        let (label, tint) = if tag.0.duration().is_some() {
+        let (label, tint) = if perk.lasting {
+            ("RUN".into(), tag.0.color())
+        } else if tag.0.duration().is_some() {
             let tint = if perk.left < 2.0 && blink { Color::srgb(1.0, 0.4, 0.35) } else { Color::WHITE };
             (format!("{:.1}s", perk.left.max(0.0)), tint)
         } else {
@@ -458,12 +576,152 @@ fn update_perk_hud(
         }
         color.set_if_neq(TextColor(tint));
     }
+    for (effect, mut text) in &mut effects {
+        let Some(perk) = active(effect.0) else { continue };
+        let line = if perk.lasting { effect.0.lasting_effect() } else { effect.0.effect() };
+        if text.0 != line {
+            text.0 = line.into();
+        }
+    }
     for (fill, mut meter) in &mut fills {
         let Some(perk) = active(fill.0) else { continue };
-        let frac = perk.left / perk.total;
+        // A lasting perk stays full.
+        let frac = if perk.lasting { 1.0 } else { perk.left / perk.total };
         if meter.frac != frac {
             meter.frac = frac;
         }
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bevy::time::TimeUpdateStrategy;
+
+    use super::*;
+    use crate::abilities::Passive;
+    use crate::class::PirateClass;
+    use crate::guns::GunKind;
+    use crate::net::HOST_ID;
+
+    const DT: f32 = 0.1;
+
+    /// Perks ticking on one pirate, and nothing else.
+    fn pirate(perks: Perks) -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(DT)))
+            .add_systems(Update, (tick_perks, lasting_perks).chain());
+        let player = Player {
+            owner: HOST_ID,
+            class: PirateClass::Gunner,
+            passive: Passive::Supply,
+            active: None,
+            slot: 0,
+            credits: 0,
+            items: 0,
+            status: PirateStatus::Active,
+            left_early: false,
+            payout: 0,
+            deck: 0,
+            name: String::new(),
+        };
+        let arsenal = Arsenal::new(&[GunKind::BlasterPistol, GunKind::PulseRifle]);
+        let pirate = app.world_mut().spawn((player, Health::new(100.0, 0.0), perks, arsenal)).id();
+        // The first update only starts the clock.
+        app.update();
+        (app, pirate)
+    }
+
+    fn run(app: &mut App, secs: f32) {
+        for _ in 0..(secs / DT).round() as usize {
+            app.update();
+        }
+    }
+
+    fn lasting(kinds: &[PerkKind]) -> Perks {
+        let mut perks = Perks::default();
+        let (mut health, mut dash, mut arsenal, mut ability) = (Health::new(100.0, 0.0), Dash::default(), Arsenal::new(&[]), Ability::default());
+        for &kind in kinds {
+            grant_lasting(kind, &mut perks, &mut health, &mut dash, &mut arsenal, &mut ability);
+        }
+        perks
+    }
+
+    /// Lasting perks never tick down, and falling doesn't take them; a timed
+    /// one beside them still runs out, and falling ends it.
+    #[test]
+    fn lasting_perks_last_through_time_and_falling() {
+        let mut perks = lasting(&[PerkKind::Overdrive, PerkKind::NanoPatch]);
+        perks.start(PerkKind::ShockField);
+        let (mut app, pirate) = pirate(perks);
+        run(&mut app, 30.0);
+        let perks = app.world().get::<Perks>(pirate).unwrap();
+        assert!(perks.has(PerkKind::Overdrive) && perks.has(PerkKind::NanoPatch), "instant or timed, they last");
+        assert!(!perks.has(PerkKind::ShockField), "the timed one ran out");
+
+        let mut perks = perks.clone();
+        perks.start(PerkKind::Cloak);
+        app.world_mut().entity_mut(pirate).insert(perks);
+        app.world_mut().get_mut::<Health>(pirate).unwrap().current = 0.0;
+        app.update();
+        let perks = app.world().get::<Perks>(pirate).unwrap();
+        assert!(perks.lasting(PerkKind::Overdrive) && perks.lasting(PerkKind::NanoPatch));
+        assert!(!perks.has(PerkKind::Cloak), "falling ends a timed one");
+        assert!(perks.0.iter().all(|p| p.left > 0.0), "never counted down");
+    }
+
+    /// One running as a timed perk becomes lasting; buying or picking up a
+    /// timed one never cuts a lasting one short.
+    #[test]
+    fn timed_and_lasting_meet() {
+        let mut perks = Perks::default();
+        perks.start(PerkKind::Overdrive);
+        perks.start_lasting(PerkKind::Overdrive);
+        assert_eq!(perks.0.len(), 1);
+        assert!(perks.lasting(PerkKind::Overdrive));
+        perks.start(PerkKind::Overdrive);
+        assert!(perks.lasting(PerkKind::Overdrive), "still lasting");
+        assert!(!perks.lasting(PerkKind::Cloak));
+    }
+
+    /// A Cloak never lasts the run: the first shot gives it away. Granted
+    /// as lasting all the same, it runs its usual time.
+    #[test]
+    fn a_cloak_never_lasts_the_run() {
+        assert!(!PerkKind::LASTING.contains(&PerkKind::Cloak));
+        let perks = lasting(&[PerkKind::Cloak]);
+        assert!(perks.has(PerkKind::Cloak) && !perks.lasting(PerkKind::Cloak));
+    }
+
+    #[test]
+    fn a_lasting_nano_patch_mends_hull() {
+        let (mut app, pirate) = pirate(lasting(&[PerkKind::NanoPatch]));
+        app.world_mut().get_mut::<Health>(pirate).unwrap().current = 50.0;
+        run(&mut app, 2.0);
+        let hull = app.world().get::<Health>(pirate).unwrap().current;
+        assert!((hull - (50.0 + 2.0 * NANO_REGEN)).abs() < 0.5, "hull {hull}");
+        run(&mut app, 100.0);
+        assert_eq!(app.world().get::<Health>(pirate).unwrap().current, 100.0, "never past full");
+    }
+
+    /// A lasting Resupply adds a magazine of spare rounds to every limited gun
+    /// every `TRICKLE` seconds, up to what each carries.
+    #[test]
+    fn a_lasting_resupply_trickles_ammo_in() {
+        let (mut app, pirate) = pirate(lasting(&[PerkKind::Resupply]));
+        let spare = |app: &App| app.world().get::<Arsenal>(pirate).unwrap().carried().nth(1).unwrap().spare.unwrap();
+        let rifle = GunKind::PulseRifle;
+        let start = spare(&app);
+        assert_eq!(Some(start), Arsenal::new(&[rifle]).carried().next().unwrap().spare);
+        run(&mut app, TRICKLE - 0.5);
+        assert_eq!(spare(&app), start);
+        run(&mut app, 1.0);
+        let magazine = Arsenal::new(&[rifle]).in_hand().magazine;
+        assert_eq!(spare(&app), start + magazine);
+        run(&mut app, TRICKLE * 10.0);
+        assert_eq!(spare(&app), start * 2, "up to the most it carries");
+    }
+}

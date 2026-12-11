@@ -3663,6 +3663,53 @@ TANK_SPENT = (
 )
 
 
+# 16x20 lucky box for survival runs: a steel chest with a lit seam under its
+# lid and a question mark in its window, on a gold-striped plinth. The seam
+# and the question mark are left dim: the game lays their light over them.
+LUCKY_BOX = (
+    [
+        "..kkkkkkkkkkkk..",
+        ".kHHHHHHHHHHHHk.",
+        "kHHCCCCCCCCCCCck",
+        "kHCCCCCCCCCCCcck",
+        "kHCCCCCCCCCCCcck",
+        "kkkkkkkkkkkkkkkk",
+        "kLLLlLLLLLLlLLLk",
+        "kkkkkkkkkkkkkkkk",
+        "kHCkkkkkkkkkkCck",
+        "kHCkGGGQQGGGkCck",
+        "kHCkGGQggQGGkCck",
+        "kHCkGgGGGQGGkCck",
+        "kHCkGGGGQGGGkCck",
+        "kHCkGGGQGGGGkCck",
+        "kHCkGGGgGGgGkCck",
+        "kHCkGGGQGGGGkCck",
+        "kHCkkkkkkkkkkCck",
+        "kHCCyYyYyYyYCcck",
+        ".kcccccccccccck.",
+        "..kkkkkkkkkkkk..",
+    ],
+    {
+        "H": rgb(150, 160, 186),
+        "C": rgb(96, 104, 128),
+        "c": rgb(58, 64, 82),
+        "L": rgb(40, 110, 86),
+        "l": rgb(26, 72, 58),
+        "G": rgb(10, 24, 22),
+        "g": rgb(22, 44, 40),
+        "Q": rgb(44, 120, 94),
+        "Y": rgb(255, 200, 70),
+        "y": rgb(40, 34, 30),
+    },
+)
+# Just the seam and the question mark, white, so the game can tint them and
+# make them pulse, flash while it rolls, and go dim while it cools down.
+LUCKY_LIGHT = {
+    "L": rgb(255, 255, 255, 170),
+    "l": rgb(255, 255, 255, 110),
+    "Q": WHITE,
+}
+
 # 10x12 emitter post, one on the wall at each end of a blockade's doorway:
 # a steel housing facing the camera, a hazard band, and the lens it throws
 # the field from. Square to the camera, so it reads the same whichever way
@@ -4017,6 +4064,13 @@ def main():
     puddle = acid_puddle()
     write_png(ROOT / "kiosk" / "acid_puddle.png", puddle)
     write_png(ROOT / "kiosk" / "acid_puddle_v.png", transpose(puddle))
+    lucky = from_ascii("lucky_box", *LUCKY_BOX, width=16, height=20)
+    write_png(ROOT / "kiosk" / "lucky_box.png", lucky)
+    lucky_rows = ["".join(c if c in LUCKY_LIGHT else "." for c in r) for r in LUCKY_BOX[0]]
+    lucky_light = from_ascii("lucky_box_light", lucky_rows, LUCKY_LIGHT, width=16, height=20)
+    write_png(ROOT / "kiosk" / "lucky_box_light.png", lucky_light)
+    lucky_glow = radial(32, WHITE, 200, power=2.0)
+    write_png(ROOT / "kiosk" / "lucky_box_glow.png", lucky_glow)
     blast = annihilation()
     write_png(ROOT / "fx" / "annihilation.png", blast)
 
@@ -4044,6 +4098,7 @@ def main():
         contact_sheet(
             [vending, vending_glass, tank, tank_core, tank_spent, tank_glow, post, post_lens, field, field_v]
             + [acid_post, acid_glow, sprays[0], sprays[2], puddle]
+            + [lucky, lucky_light, lucky_glow]
         ),
     )
     write_png(PREVIEW / "annihilation.png", contact_sheet([blast], scale=2))

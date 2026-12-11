@@ -29,6 +29,7 @@ use crate::perks::{PerkPickup, Perks};
 use crate::player::{Aim, Dash, Player, Walking};
 use crate::vault::{Looting, Vault};
 use crate::stats::RunStats;
+use crate::survival::{LuckyBox, SurvivalStatus, Survivor};
 use crate::trust::{Key, Receipt};
 use crate::{GameState, Level};
 
@@ -431,6 +432,9 @@ impl Plugin for NetPlugin {
             .replicate::<StalkerLook>()
             .replicate::<BruteLook>()
             .replicate::<PrismLook>()
+            .replicate::<SurvivalStatus>()
+            .replicate::<Survivor>()
+            .replicate::<LuckyBox>()
             .add_client_message::<PlayerInput>(Channel::Ordered)
             .add_client_message::<ChooseLoadout>(Channel::Ordered)
             .add_client_message::<TakePart>(Channel::Ordered)

@@ -227,6 +227,59 @@ challenge fails.
 
 New challenges go in `catalog` in `src/challenge.rs`.
 
+## Survival
+
+Instead of a heist, hold one deck against rounds of guards that grow every
+time. Pick **SOLO → SURVIVAL** in the main menu, or as the host, switch
+**MODE** in the crew lobby before you start; joiners see the host's pick
+beside their buttons. A solo run again, or a restart, keeps the mode.
+
+- The deck is the first deck of the run's seed, with its blockades, acid
+  sprayers and anti-matter containers, one vending machine (the one nearest
+  where you arrive) and two lucky boxes.
+  There's no loot, vault, boss or guards on it when you arrive; the vault
+  room's gate stands open, so the room is just more floor. The lift and the
+  pads do nothing: there's no getting out.
+- The station is in lockdown from the start, so every guard hunts the crew.
+- After a short break, round 1 starts. Each round brings more guards than the
+  last, a few at a time, more for a bigger crew and nastier as the rounds go
+  on. Every other round (2, 4, 6...) is a surge, with half as many guards
+  again. Beat every one of them and the round is survived; a break follows
+  before the next. The top of the screen shows the round and the guards left,
+  or the seconds to the next one, and warns of a surge coming.
+- A pirate who goes down is back in at the end of the round, beside a living
+  crewmate, at half hull. Solo, going down ends the run, as does the whole
+  crew going down together.
+- Survival banks nothing: the run only ends with the crew wiped, and a wipe
+  pays nobody.
+
+**Streaks.** Every round you survive without going down adds one to your
+streak, shown under the round. Every 3 in a row pays out: 500 cr into your
+haul, hull and shield back to full, and every gun refilled. Going down starts
+your streak over.
+
+**Lucky boxes.** Press E beside a ready box to roll it for 750 cr out of the
+haul. It flicks through every gun and perk for a moment, then hands you one of
+them:
+
+- **A gun, MK II** (most of the time; the Annihilator only rarely): it waits
+  over the box for 6 s. Switch to the slot you want it in and press E to take
+  it; if you carry that gun already, that one is boosted and refilled instead.
+  Leave it and it's gone. Only whoever paid can take it. A MK II gun hits 50% harder, holds half as many rounds again,
+  reloads a quarter faster and carries twice the spare rounds.
+- **A perk for the rest of the run:** it never runs out and survives going
+  down. Overdrive is for one gun: it waits over the box like a gun, and the
+  slot you're holding when you press E never uses ammo again (the rest use
+  ammo as ever). Shock Field keeps going; Nano Patch slowly mends your
+  hull; Recharge makes your ability cool down twice as fast; Resupply tops up
+  your spare rounds every few seconds. Cloak is never a prize: the first shot
+  gives it away, so it can't last.
+
+The prize shows over the box until it's ready again, about 8 s later, with
+exactly what it changes under its name: each stat as it was, then the change
+in green (e.g. "DAMAGE 14 -> +7", "RELOAD 0.9s -> -0.2s", or for a perk
+"LASTS 12s -> the whole run"). Go down while it rolls and the prize is lost.
+
 Built with Rust and [Bevy](https://bevyengine.org/); LAN multiplayer uses
 [bevy_replicon](https://github.com/projectharmonia/bevy_replicon).
 
@@ -461,7 +514,7 @@ for nobody.
 | 1-4 / wheel | Bumpers | Switch gun |
 | Q | Left trigger | Class ability (Hack: Q or left trigger to aim, left click or right trigger to hack) |
 | Right click | B (East) | Call a hack off |
-| E | Y (North) | Take loot; hold at the vault to pull bars |
+| E | Y (North) | Take loot or use a fixture; hold at the vault to pull bars |
 | Y / N | D-pad up / down | Join / turn down a crewmate's call to breach the vault |
 | Enter | Start | Play again (results screen) |
 | Esc | Select | Back; twice mid-run to drop out to the crew lobby, twice in the lobby to leave the crew |
@@ -485,7 +538,8 @@ Options: `--seed N`, `--runs N`, `--crew 1-8`,
 `--passive NAME` and `--active NAME` (e.g. `ricochet`, `riotshield`; for the bots whose class has it),
 `--skill PATH=RANK`, repeatable (e.g. `--skill reflect=6 --skill bastion=11`; for the bots whose class has the path),
 `--gun NAME`, repeatable (e.g. `--gun annihilator --gun pulserifle`; every bot's guns, as many as its slots hold, bought or not), `--bot random|idle`,
-`--time SECS` (per-run limit), `--hz N` (steps per game second).
+`--time SECS` (per-run limit), `--hz N` (steps per game second),
+`--mode heist|survival` (see [Survival](#survival)).
 
 ## Development
 

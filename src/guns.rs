@@ -297,6 +297,17 @@ const ANNIHILATOR: GunStats = GunStats {
 /// Banked credits to buy the Annihilator for good.
 const ANNIHILATOR_PRICE: u32 = 15_000;
 
+// A boosted ("MK II") gun, from a survival lucky box: every shot hits harder,
+// the magazine holds more and reloads quicker, and it carries more spare rounds.
+/// Damage of a boosted gun's shots, grenades, orbs and arcs, as a share of the plain gun's.
+pub const BOOST_DAMAGE: f32 = 1.5;
+/// A boosted gun's magazine, as a share of the plain one's (rounded).
+pub const BOOST_MAGAZINE: f32 = 1.5;
+/// A boosted gun's reload time, as a share of the plain one's.
+pub const BOOST_RELOAD: f32 = 0.75;
+/// A boosted gun's spare rounds at the start (and so its cap), times the plain one's.
+pub const BOOST_RESERVE: u32 = 2;
+
 impl GunKind {
     pub const ALL: [GunKind; 8] = [
         Self::BlasterPistol,
@@ -338,6 +349,30 @@ impl GunKind {
         sprite.strip_prefix("sprites/guns/").and_then(|s| s.strip_suffix(".png")).unwrap_or(sprite)
     }
 
+    /// Its boosted version's name in capitals, e.g. "PULSE RIFLE MK II".
+    pub fn boosted_name(self) -> String {
+        format!("{} MK II", self.stats().name.to_uppercase())
+    }
+
+    /// How its boosted version differs from the plain gun, stat by stat: the
+    /// stat, the plain gun's figure, and the change, signed, e.g. ("DAMAGE",
+    /// "14", "+7") or ("RELOAD", "0.9s", "-0.2s"). Worked out the same way
+    /// the boost itself is, so it's always what the gun really gets. A gun
+    /// that never runs dry has no spare rounds to add to.
+    pub fn boost_changes(self) -> Vec<(&'static str, String, String)> {
+        let (plain, boosted) = (Gun::new(self, false), Gun::new(self, true));
+        let damage = self.stats().damage;
+        let mut changes = vec![
+            ("DAMAGE", figure(damage), signed(damage * boosted.damage_scale() - damage, "")),
+            ("MAGAZINE", plain.magazine().to_string(), signed(boosted.magazine() as f32 - plain.magazine() as f32, "")),
+            ("RELOAD", seconds(plain.reload_time()), signed(boosted.reload_time() - plain.reload_time(), "s")),
+        ];
+        if let (Some(was), Some(now)) = (plain.reserve(), boosted.reserve()) {
+            changes.push(("SPARE", was.to_string(), signed(now as f32 - was as f32, "")));
+        }
+        changes
+    }
+
     /// Its first word in capitals, for short labels: "RAIL", "NOVA".
     pub fn short_name(self) -> String {
         self.stats().name.split(' ').next().unwrap_or_default().to_uppercase()
@@ -358,26 +393,87 @@ impl GunKind {
     }
 }
 
+/// A stat's figure: whole when it's big enough for tenths not to matter.
+fn figure(value: f32) -> String {
+    if value >= 10.0 || value.fract() == 0.0 { format!("{value:.0}") } else { format!("{value:.1}") }
+}
+
+/// Seconds to a tenth, e.g. "0.9s".
+fn seconds(value: f32) -> String {
+    format!("{value:.1}s")
+}
+
+/// A change with its sign, e.g. "+7" or "-0.2s".
+fn signed(change: f32, unit: &str) -> String {
+    let sign = if change < 0.0 { "-" } else { "+" };
+    let size = if unit == "s" { format!("{:.1}", change.abs()) } else { figure(change.abs()) };
+    format!("{sign}{size}{unit}")
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct Gun {
     kind: GunKind,
     ammo: u32,
     /// Rounds left to reload from; `None` is unlimited.
     spare: Option<u32>,
+    /// A lucky box's "MK II": see `BOOST_DAMAGE` and the rest. Everything
+    /// that reads the magazine, reload time or spare rounds goes through
+    /// `magazine`, `reload_time`, `reserve` and `spare_cap`, so it applies
+    /// everywhere.
+    #[serde(default)]
+    boosted: bool,
+    /// A lucky box's Overdrive, put on this gun: it fires without using ammo
+    /// for the rest of the run, like the perk does for every gun while it runs.
+    #[serde(default)]
+    endless: bool,
     /// Host only: seconds of reload done on it in the holster, by a hot swap.
     #[serde(skip)]
     holstered: f32,
 }
 
 impl Gun {
+    /// A fresh `kind`, boosted or not: magazine full, its starting spare rounds.
+    fn new(kind: GunKind, boosted: bool) -> Self {
+        let mut gun = Self { kind, ammo: 0, spare: None, boosted, endless: false, holstered: 0.0 };
+        gun.ammo = gun.magazine();
+        gun.spare = gun.reserve();
+        gun
+    }
+
+    /// Rounds a full magazine holds.
+    fn magazine(&self) -> u32 {
+        let magazine = self.kind.stats().magazine;
+        if self.boosted { (magazine as f32 * BOOST_MAGAZINE).round() as u32 } else { magazine }
+    }
+
+    /// Seconds a reload takes.
+    fn reload_time(&self) -> f32 {
+        self.kind.stats().reload_time * if self.boosted { BOOST_RELOAD } else { 1.0 }
+    }
+
+    /// Spare rounds carried at the start; `None` for unlimited.
+    fn reserve(&self) -> Option<u32> {
+        self.kind.stats().reserve.map(|r| if self.boosted { r * BOOST_RESERVE } else { r })
+    }
+
+    /// The most spare rounds it carries: twice its reserve.
+    fn spare_cap(&self) -> Option<u32> {
+        self.reserve().map(|r| r * 2)
+    }
+
+    /// What its shots' damage is multiplied by.
+    fn damage_scale(&self) -> f32 {
+        if self.boosted { BOOST_DAMAGE } else { 1.0 }
+    }
+
     /// Whether a reload would put rounds in it.
     fn can_reload(&self) -> bool {
-        self.ammo < self.kind.stats().magazine && self.spare.is_none_or(|s| s > 0)
+        self.ammo < self.magazine() && self.spare.is_none_or(|s| s > 0)
     }
 
     /// Tops the magazine up from the spare rounds.
     fn load(&mut self) {
-        let wanted = self.kind.stats().magazine - self.ammo;
+        let wanted = self.magazine().saturating_sub(self.ammo);
         let loaded = self.spare.map_or(wanted, |s| s.min(wanted));
         self.ammo += loaded;
         if let Some(spare) = &mut self.spare {
@@ -406,15 +502,7 @@ pub struct Arsenal {
 impl Arsenal {
     pub fn new(kinds: &[GunKind]) -> Self {
         Self {
-            guns: kinds
-                .iter()
-                .map(|&kind| Gun {
-                    kind,
-                    ammo: kind.stats().magazine,
-                    spare: kind.stats().reserve,
-                    holstered: 0.0,
-                })
-                .collect(),
+            guns: kinds.iter().map(|&kind| Gun::new(kind, false)).collect(),
             current: 0,
             cooldown: 0.0,
             reloading: None,
@@ -428,7 +516,7 @@ impl Arsenal {
     /// Fills every magazine and cancels any reload.
     pub fn refill(&mut self) {
         for gun in &mut self.guns {
-            gun.ammo = gun.kind.stats().magazine;
+            gun.ammo = gun.magazine();
         }
         self.reloading = None;
     }
@@ -438,8 +526,10 @@ impl Arsenal {
     pub fn resupply(&mut self) {
         self.refill();
         for gun in &mut self.guns {
-            if let (Some(spare), Some(reserve)) = (gun.spare.as_mut(), gun.kind.stats().reserve) {
-                *spare = (*spare).max(reserve * 2);
+            if let Some(cap) = gun.spare_cap()
+                && let Some(spare) = gun.spare.as_mut()
+            {
+                *spare = (*spare).max(cap);
             }
         }
     }
@@ -447,11 +537,11 @@ impl Arsenal {
     /// Adds a magazine's worth of spare rounds to `kind`, up to twice its
     /// reserve. Returns the rounds actually added.
     pub fn add_ammo_for(&mut self, kind: GunKind) -> u32 {
-        let stats = kind.stats();
-        let Some(reserve) = stats.reserve else { return 0 };
-        let Some(spare) = self.guns.iter_mut().find(|g| g.kind == kind).and_then(|g| g.spare.as_mut()) else { return 0 };
+        let Some(gun) = self.guns.iter_mut().find(|g| g.kind == kind) else { return 0 };
+        let (magazine, cap) = (gun.magazine(), gun.spare_cap());
+        let (Some(spare), Some(cap)) = (gun.spare.as_mut(), cap) else { return 0 };
         let before = *spare;
-        *spare = (*spare + stats.magazine).min(reserve * 2);
+        *spare = (*spare + magazine).min(cap).max(before);
         *spare - before
     }
 
@@ -459,7 +549,65 @@ impl Arsenal {
     pub fn needs_ammo_for(&self, kind: GunKind) -> bool {
         self.guns
             .iter()
-            .any(|gun| gun.kind == kind && matches!((gun.spare, kind.stats().reserve), (Some(spare), Some(reserve)) if spare < reserve * 2))
+            .any(|gun| gun.kind == kind && matches!((gun.spare, gun.spare_cap()), (Some(spare), Some(cap)) if spare < cap))
+    }
+
+    /// A lucky box's gun: `kind`, boosted ("MK II"). One already carried is
+    /// boosted where it is and refilled, magazine and a full load of spare
+    /// rounds; otherwise it takes the place of the gun in hand, boosted and
+    /// full. Says whether it was one already carried.
+    pub fn grant_boosted(&mut self, kind: GunKind) -> bool {
+        let carried = self.guns.iter().position(|g| g.kind == kind);
+        let index = carried.unwrap_or(self.current);
+        let gun = &mut self.guns[index];
+        if carried.is_some() {
+            gun.boosted = true;
+            gun.ammo = gun.magazine();
+            gun.spare = match (gun.spare, gun.reserve()) {
+                (Some(spare), Some(reserve)) => Some(spare.max(reserve)),
+                (_, reserve) => reserve,
+            };
+            gun.holstered = 0.0;
+        } else {
+            *gun = Gun::new(kind, true);
+        }
+        if index == self.current {
+            self.reloading = None;
+            self.burst_left = 0;
+            self.charge = 0.0;
+        }
+        carried.is_some()
+    }
+
+    /// A lucky box's Overdrive, on the gun in hand: a full magazine, and no
+    /// ammo used from it for the rest of the run.
+    pub fn make_endless_in_hand(&mut self) {
+        let current = self.current;
+        let gun = &mut self.guns[current];
+        gun.endless = true;
+        gun.ammo = gun.magazine();
+        self.reloading = None;
+    }
+
+    /// Every carried gun, in slot order, as the HUD shows them.
+    pub fn carried(&self) -> impl Iterator<Item = CarriedGun> + '_ {
+        self.guns.iter().map(CarriedGun::of)
+    }
+
+    /// The gun in hand, as the HUD shows it.
+    pub fn in_hand(&self) -> CarriedGun {
+        CarriedGun::of(self.gun())
+    }
+
+    /// Shots fired so far.
+    #[cfg(test)]
+    pub fn shots(&self) -> u32 {
+        self.shots
+    }
+
+    /// The slot of the gun in hand.
+    pub fn current(&self) -> usize {
+        self.current
     }
 
     /// The carried guns with limited ammo.
@@ -478,7 +626,7 @@ impl Arsenal {
             let current = self.current;
             if let Some(left) = self.reloading {
                 let gun = &mut self.guns[current];
-                gun.holstered = (gun.kind.stats().reload_time - left).max(0.0);
+                gun.holstered = (gun.reload_time() - left).max(0.0);
             }
             self.guns[index].holstered = 0.0;
             self.current = index;
@@ -493,7 +641,7 @@ impl Arsenal {
     /// it would burn if loosed now (at least one).
     pub fn charged(&self) -> Option<(f32, u32)> {
         let FireMode::Charge { cell_time, .. } = self.gun().kind.stats().mode else { return None };
-        let magazine = self.gun().kind.stats().magazine;
+        let magazine = self.gun().magazine();
         (self.charge > 0.0).then(|| {
             let cells = ((self.charge / cell_time).ceil() as u32).clamp(1, magazine);
             (self.charge / (cell_time * magazine as f32), cells)
@@ -502,7 +650,7 @@ impl Arsenal {
 
     fn start_reload(&mut self) {
         if self.reloading.is_none() && self.gun().can_reload() {
-            self.reloading = Some(self.gun().kind.stats().reload_time);
+            self.reloading = Some(self.gun().reload_time());
         }
     }
 
@@ -516,11 +664,49 @@ impl Arsenal {
                 continue;
             }
             gun.holstered += dt * rate;
-            if gun.holstered >= gun.kind.stats().reload_time {
+            if gun.holstered >= gun.reload_time() {
                 gun.load();
                 gun.holstered = 0.0;
             }
         }
+    }
+}
+
+/// One carried gun as the HUD shows it, from `Arsenal::carried` or
+/// `Arsenal::in_hand`: the figures already have any boost in them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct CarriedGun {
+    pub kind: GunKind,
+    /// A lucky box's "MK II" (see `GunKind::boosted_name`).
+    pub boosted: bool,
+    /// Rounds in the magazine.
+    pub ammo: u32,
+    /// Rounds a full magazine holds.
+    pub magazine: u32,
+    /// Spare rounds; `None` is unlimited.
+    pub spare: Option<u32>,
+    /// Seconds a reload takes.
+    pub reload_time: f32,
+    /// Never uses ammo, for the run: a lucky box's Overdrive.
+    pub endless: bool,
+}
+
+impl CarriedGun {
+    fn of(gun: &Gun) -> Self {
+        Self {
+            kind: gun.kind,
+            boosted: gun.boosted,
+            ammo: gun.ammo,
+            magazine: gun.magazine(),
+            spare: gun.spare,
+            reload_time: gun.reload_time(),
+            endless: gun.endless,
+        }
+    }
+
+    /// Its name in capitals, "MK II" and all.
+    pub fn name(&self) -> String {
+        if self.boosted { self.kind.boosted_name() } else { self.kind.stats().name.to_uppercase() }
     }
 }
 
@@ -667,12 +853,13 @@ fn fire(
         }
 
         let stats = arsenal.gun().kind.stats();
-        let infinite = perks.has(PerkKind::Overdrive);
+        let magazine = arsenal.gun().magazine();
+        let infinite = perks.has(PerkKind::Overdrive) || arsenal.gun().endless;
         // Rounds the shot burns: one, or a charging gun's cells.
         let mut cells = 1;
         if let FireMode::Charge { cell_time, .. } = stats.mode {
             // Can't charge past what's in the magazine.
-            let loaded = if infinite { stats.magazine } else { arsenal.gun().ammo };
+            let loaded = if infinite { magazine } else { arsenal.gun().ammo };
             if arsenal.reloading.is_some() || loaded == 0 {
                 if arsenal.charge != 0.0 {
                     arsenal.charge = 0.0;
@@ -707,8 +894,9 @@ fn fire(
             continue;
         }
 
-        // A Bulwark nearby, or a challenge's reward, makes every shot count for more.
-        let boost = boons.damage() * rewards.damage();
+        // A Bulwark nearby, a challenge's reward, or a boosted gun makes every
+        // shot count for more.
+        let boost = boons.damage() * rewards.damage() * arsenal.gun().damage_scale();
         let damage = stats.damage * boost;
         let ricochet = if player.passive == Passive::Ricochet { RICOCHET_CHANCE } else { 0.0 };
         let origin = transform.translation.truncate();
@@ -812,7 +1000,7 @@ fn fire(
 
             FireMode::Charge { radius, arc_damage, arc_reach, .. } => {
                 // Everything scales with the share of the magazine it burns.
-                let power = cells as f32 / stats.magazine as f32;
+                let power = cells as f32 / magazine as f32;
                 spawn_nova(
                     &mut commands,
                     NovaOrb {
@@ -1064,7 +1252,8 @@ fn update_weapon_hud(
     let Some(arsenal) = arsenal else { return };
     let (player, arsenal, perks) = *arsenal;
     let shielding = riot_shields.iter().any(|s| s.owner == player.owner);
-    let gun = arsenal.gun();
+    // With any lucky box boost in its magazine, reload and name.
+    let gun = arsenal.in_hand();
     let stats = gun.kind.stats();
 
     let image = images.get(gun.kind);
@@ -1093,29 +1282,29 @@ fn update_weapon_hud(
     }
 
     let (mut name_text, mut name_color) = name.into_inner();
-    name_text.set_if_neq(Text(format!("{}  {}", arsenal.current + 1, stats.name.to_uppercase())));
+    name_text.set_if_neq(Text(format!("{}  {}", arsenal.current + 1, gun.name())));
     name_color.set_if_neq(TextColor(stats.color));
 
     let (mut ammo_text, mut ammo_color) = ammo.into_inner();
     let red = Color::srgb(1.0, 0.35, 0.35);
     let (big, small, color, frac, bar) = if let (false, Some((frac, cells))) = (shielding, arsenal.charged()) {
         let label = if frac >= 1.0 { "FULL CHARGE" } else { "CHARGING" };
-        (format!("{cells} / {}", stats.magazine), label.into(), stats.color, frac, stats.color)
+        (format!("{cells} / {}", gun.magazine), label.into(), stats.color, frac, stats.color)
     } else {
         match arsenal.reloading {
             _ if shielding => ("SHIELD UP".into(), String::new(), RIOT_COLOR, 1.0, RIOT_COLOR),
-            _ if perks.has(PerkKind::Overdrive) => {
+            _ if perks.has(PerkKind::Overdrive) || gun.endless => {
                 let color = PerkKind::Overdrive.color();
                 ("INFINITE".into(), String::new(), color, 1.0, color)
             }
             Some(left) => {
                 let amber = Color::srgb(1.0, 0.8, 0.3);
-                ("RELOADING".into(), format!("{left:.1}s"), amber, 1.0 - left / stats.reload_time, amber)
+                ("RELOADING".into(), format!("{left:.1}s"), amber, 1.0 - left / gun.reload_time, amber)
             }
             None if gun.ammo == 0 && gun.spare == Some(0) => ("EMPTY".into(), "no spare ammo".into(), red, 0.0, red),
             None => {
                 let spare = gun.spare.map_or("/ INF".to_string(), |s| format!("/ {s}"));
-                let frac = gun.ammo as f32 / stats.magazine as f32;
+                let frac = gun.ammo as f32 / gun.magazine as f32;
                 let color = if gun.ammo == 0 { red } else { Color::WHITE };
                 let bar = if frac <= 0.25 { red } else { Color::srgba(1.0, 1.0, 1.0, 0.85) };
                 (gun.ammo.to_string(), spare, color, frac, bar)
@@ -1148,6 +1337,25 @@ mod tests {
 
     /// A resupply fills every magazine and packs every limited gun with as
     /// many spare rounds as it carries, never taking any away.
+    /// What a MK II gets is read off the plain and boosted gun, stat by
+    /// stat, with no spare rounds to add on a gun that never runs dry.
+    #[test]
+    fn the_boost_reads_out_each_stat() {
+        let changes = |kind: GunKind| -> Vec<(&str, String, String)> { kind.boost_changes() };
+        assert_eq!(
+            changes(GunKind::BlasterPistol),
+            [
+                ("DAMAGE", "14".to_string(), "+7".to_string()),
+                ("MAGAZINE", "12".into(), "+6".into()),
+                ("RELOAD", "0.9s".into(), "-0.2s".into()),
+            ]
+        );
+        let rifle = changes(GunKind::PulseRifle);
+        let spare = rifle.iter().find(|(stat, ..)| *stat == "SPARE").expect("a limited gun's spares");
+        let was: u32 = spare.1.parse().unwrap();
+        assert_eq!(spare.2, format!("+{}", was * (BOOST_RESERVE - 1)));
+    }
+
     #[test]
     fn resupply_fills_every_gun() {
         let kinds = [GunKind::BlasterPistol, GunKind::PulseRifle, GunKind::GrenadeLauncher];
@@ -1170,6 +1378,90 @@ mod tests {
         let before: Vec<_> = arsenal.guns.iter().map(|g| (g.ammo, g.spare)).collect();
         arsenal.resupply();
         assert_eq!(before, arsenal.guns.iter().map(|g| (g.ammo, g.spare)).collect::<Vec<_>>());
+    }
+
+    /// A lucky box's gun already carried is boosted where it is and filled,
+    /// magazine and spare rounds, leaving the gun in hand alone.
+    #[test]
+    fn a_gun_prize_boosts_one_carried_in_place() {
+        let mut arsenal = Arsenal::new(&[GunKind::BlasterPistol, GunKind::PulseRifle]);
+        arsenal.guns[1].ammo = 3;
+        arsenal.guns[1].spare = Some(5);
+        assert!(arsenal.grant_boosted(GunKind::PulseRifle));
+        assert_eq!(arsenal.current(), 0);
+        let kinds: Vec<_> = arsenal.carried().map(|g| (g.kind, g.boosted)).collect();
+        assert_eq!(kinds, [(GunKind::BlasterPistol, false), (GunKind::PulseRifle, true)]);
+        let rifle = arsenal.carried().nth(1).unwrap();
+        assert_eq!(rifle.magazine, 45, "30 x 1.5");
+        assert_eq!((rifle.ammo, rifle.spare), (45, Some(180)), "full, and twice the spare rounds");
+        assert_eq!(rifle.name(), "PULSE RIFLE MK II");
+        assert_eq!(GunKind::PulseRifle.boosted_name(), "PULSE RIFLE MK II");
+        // More spare than a full load already: kept.
+        arsenal.guns[1].spare = Some(300);
+        arsenal.grant_boosted(GunKind::PulseRifle);
+        assert_eq!(arsenal.carried().nth(1).unwrap().spare, Some(300));
+    }
+
+    /// One not carried takes the place of the gun in hand, boosted and full,
+    /// cancelling whatever the old one was doing.
+    #[test]
+    fn a_gun_prize_replaces_the_gun_in_hand() {
+        let mut arsenal = Arsenal::new(&[GunKind::BlasterPistol, GunKind::PulseRifle]);
+        arsenal.select(1);
+        arsenal.guns[1].ammo = 0;
+        arsenal.reloading = Some(1.0);
+        assert!(!arsenal.grant_boosted(GunKind::RailLance));
+        assert_eq!(arsenal.reloading, None);
+        let hand = arsenal.in_hand();
+        assert_eq!((hand.kind, hand.boosted), (GunKind::RailLance, true));
+        assert_eq!((hand.ammo, hand.magazine, hand.spare), (5, 5, Some(12)), "3 x 1.5 rounded; 6 x 2 spare");
+        assert_eq!(arsenal.carried().next().unwrap().kind, GunKind::BlasterPistol, "the other slot untouched");
+        assert_eq!(arsenal.carried().count(), 2);
+    }
+
+    /// A boosted gun's bigger magazine, quicker reload and doubled spare cap
+    /// apply everywhere: reloads by hand and in the holster, refills,
+    /// resupplies, ammo boxes and a charging gun's cells.
+    #[test]
+    fn a_boosted_gun_reloads_quicker_and_carries_more() {
+        let rifle = GunKind::PulseRifle.stats();
+        let mut arsenal = Arsenal::new(&[GunKind::PulseRifle, GunKind::NovaCannon]);
+        arsenal.grant_boosted(GunKind::PulseRifle);
+        arsenal.guns[0].ammo = 0;
+        arsenal.start_reload();
+        assert_eq!(arsenal.reloading, Some(rifle.reload_time * BOOST_RELOAD));
+        arsenal.reloading = None;
+        arsenal.guns[0].load();
+        assert_eq!(arsenal.guns[0].ammo, 45);
+        assert_eq!(arsenal.guns[0].spare, Some(180 - 45));
+
+        // Ammo boxes: a boosted magazine's worth at a time, up to the doubled cap.
+        assert!(arsenal.needs_ammo_for(GunKind::PulseRifle));
+        assert_eq!(arsenal.add_ammo_for(GunKind::PulseRifle), 45);
+        while arsenal.needs_ammo_for(GunKind::PulseRifle) {
+            arsenal.add_ammo_for(GunKind::PulseRifle);
+        }
+        assert_eq!(arsenal.guns[0].spare, Some(360));
+        arsenal.guns[0].ammo = 1;
+        arsenal.refill();
+        assert_eq!(arsenal.guns[0].ammo, 45);
+        arsenal.guns[0].spare = Some(0);
+        arsenal.resupply();
+        assert_eq!(arsenal.guns[0].spare, Some(360));
+
+        // In the holster, on a hot swap, at the boosted pace.
+        arsenal.select(1);
+        arsenal.guns[0].ammo = 0;
+        arsenal.reload_holstered(rifle.reload_time * BOOST_RELOAD - 0.01, 1.0);
+        assert_eq!(arsenal.guns[0].ammo, 0);
+        arsenal.reload_holstered(0.02, 1.0);
+        assert_eq!(arsenal.guns[0].ammo, 45);
+
+        // A boosted Nova Cannon charges up to its bigger magazine.
+        arsenal.grant_boosted(GunKind::NovaCannon);
+        let FireMode::Charge { cell_time, .. } = GunKind::NovaCannon.stats().mode else { panic!("charges") };
+        arsenal.charge = cell_time * 100.0;
+        assert_eq!(arsenal.charged().map(|(_, cells)| cells), Some(6), "4 x 1.5 cells");
     }
 
     #[test]
@@ -1278,6 +1570,35 @@ mod tests {
         let arsenal = app.world_mut().query::<&Arsenal>().single(app.world()).unwrap();
         assert_eq!(arsenal.gun().ammo, ANNIHILATOR.magazine - 1, "a round spent");
         assert_eq!(app.world_mut().query::<&Projectile>().iter(app.world()).count(), 0, "no plain shots");
+    }
+
+    /// A boosted gun's shots hit `BOOST_DAMAGE` times as hard.
+    #[test]
+    fn a_boosted_gun_hits_harder() {
+        let mut app = App::new();
+        let loadout = Loadout { guns: vec![GunKind::PulseRifle], ..Loadout::new(PirateClass::Hacker) };
+        app.add_plugins((MinimalPlugins, StatesPlugin))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(1.0 / 60.0)))
+            .add_plugins(GamePlugins)
+            .insert_resource(Loadouts([(HOST_ID, loadout)].into_iter().collect()))
+            .insert_resource(NextSeed(7))
+            .insert_resource(Rng::new(7));
+        app.world_mut().trigger(StartSession(NetMode::Solo));
+        for _ in 0..5 {
+            app.update();
+        }
+        let mut pirates = app.world_mut().query::<(&mut Controls, &mut Arsenal, &Boons)>();
+        let (mut controls, mut arsenal, boons) = pirates.single_mut(app.world_mut()).unwrap();
+        arsenal.grant_boosted(GunKind::PulseRifle);
+        let expected = PULSE_RIFLE.damage * BOOST_DAMAGE * boons.damage();
+        controls.fire = true;
+        controls.fire_pressed = true;
+        app.update();
+        let fired: Vec<f32> = app.world_mut().query::<&Projectile>().iter(app.world()).map(|p| p.damage).collect();
+        assert!(!fired.is_empty());
+        for damage in fired {
+            assert!((damage - expected).abs() < 1e-4, "shot for {damage}, expected {expected}");
+        }
     }
 
     /// A challenge's damage reward multiplies a pirate's shots on top of their

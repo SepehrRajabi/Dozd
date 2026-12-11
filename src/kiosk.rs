@@ -29,6 +29,7 @@ use crate::net::authority;
 use crate::perks::{self, PerkKind, Perks};
 use crate::player::{self, Controls, Dash, PirateStatus, Player};
 use crate::room::{RoomGrid, TILE, Walker};
+use crate::survival::{LUCKY_COLOR, LUCKY_PRICE, LUCKY_ROLL, LuckyBox, LuckyOffer, LuckyRoll, grant_prize};
 use crate::{GameState, Level};
 
 /// A pirate this close to a fixture's centre can use it with E.
@@ -405,18 +406,22 @@ enum Fixture {
     Vending(Entity),
     Tank(Entity),
     Blockade(Entity),
+    /// A survival run's lucky box.
+    Lucky(Entity),
 }
 
 /// What a pirate at `pos` would use with E, and where it stands: nothing while
 /// loot is in reach (`loot`, including any taken this frame), as the press is
-/// the loot's; otherwise the nearest machine, unspent container or blockade
-/// (raised or not, as a restocking machine still counts).
+/// the loot's; otherwise the nearest machine, unspent container, blockade
+/// or lucky box (raised, restocking or rolling or not, as a restocking
+/// machine still counts).
 fn fixture_in_use<'a>(
     pos: Vec2,
     mut loot: impl Iterator<Item = Vec2>,
     machines: impl Iterator<Item = (Entity, Vec2)>,
     tanks: impl Iterator<Item = (Entity, &'a AntimatterTank, Vec2)>,
     blockades: impl Iterator<Item = (Entity, Vec2)>,
+    lucky: impl Iterator<Item = (Entity, Vec2)>,
 ) -> Option<(Fixture, Vec2)> {
     if loot.any(|at| at.distance(pos) <= loot::PICKUP_RADIUS) {
         return None;
@@ -425,7 +430,8 @@ fn fixture_in_use<'a>(
     // A spent shell is just scenery: it never takes a press from what's behind it.
     let tanks = tanks.filter(|(_, tank, _)| tank.state != TankState::Spent).map(|(e, _, at)| ((Fixture::Tank(e), at), at));
     let blockades = blockades.map(|(e, at)| ((Fixture::Blockade(e), at), at));
-    nearest_fixture(pos, machines.chain(tanks).chain(blockades))
+    let lucky = lucky.map(|(e, at)| ((Fixture::Lucky(e), at), at));
+    nearest_fixture(pos, machines.chain(tanks).chain(blockades).chain(lucky))
 }
 
 /// Where each of `loot` stands, and where loot was taken this frame.
@@ -448,6 +454,7 @@ fn browse_machines(
     machines: Query<(Entity, &VendingMachine, &Transform), Without<Player>>,
     tanks: Query<(Entity, &AntimatterTank, &Transform), (Without<Player>, Without<VendingMachine>)>,
     blockades: Query<(Entity, &Transform), (With<Blockade>, Without<Player>)>,
+    lucky: Query<(Entity, &Transform), (With<LuckyBox>, Without<Player>)>,
 ) {
     for (entity, player, health, transform, mut controls, pick) in &mut players {
         if controls.cycle == 0 || health.is_dead() || player.status != PirateStatus::Active {
@@ -457,7 +464,10 @@ fn browse_machines(
         let machine_spots = machines.iter().map(|(e, _, t)| (e, t.translation.truncate()));
         let tank_spots = tanks.iter().map(|(e, tank, t)| (e, tank, t.translation.truncate()));
         let blockade_spots = blockades.iter().map(|(e, t)| (e, t.translation.truncate()));
-        let Some((Fixture::Vending(machine), _)) = fixture_in_use(pos, loot_spots(&loot, &taken), machine_spots, tank_spots, blockade_spots) else {
+        let lucky_spots = lucky.iter().map(|(e, t)| (e, t.translation.truncate()));
+        let Some((Fixture::Vending(machine), _)) =
+            fixture_in_use(pos, loot_spots(&loot, &taken), machine_spots, tank_spots, blockade_spots, lucky_spots)
+        else {
             continue;
         };
         if !machines.get(machine).is_ok_and(|(_, machine, _)| machine.ready()) {
@@ -486,8 +496,9 @@ type Buyer = (
 );
 
 /// A pirate pressing E uses the fixture in reach (`fixture_in_use`): buys the
-/// perk they picked from a ready machine, arms an idle container, or raises a
-/// blockade or starts an acid sprayer that's down, if their haul covers it. Anything else, nothing
+/// perk they picked from a ready machine, arms an idle container, raises a
+/// blockade or starts an acid sprayer that's down, or sets a ready lucky box
+/// rolling (see `survival.rs`), if their haul covers it. Anything else, nothing
 /// happens.
 #[allow(clippy::type_complexity)]
 fn use_fixtures(
@@ -498,6 +509,7 @@ fn use_fixtures(
     mut machines: Query<(Entity, &mut VendingMachine, &Transform), Without<Player>>,
     mut tanks: Query<(Entity, &mut AntimatterTank, &Transform), (Without<Player>, Without<VendingMachine>)>,
     mut blockades: Query<(Entity, &mut Blockade, &Transform), Without<Player>>,
+    mut lucky: Query<(Entity, &mut LuckyBox, &Transform), Without<Player>>,
 ) {
     for (mut player, controls, transform, mut perks, mut health, mut dash, mut arsenal, mut ability, pick) in &mut players {
         if !controls.interact || health.is_dead() || player.status != PirateStatus::Active {
@@ -507,7 +519,10 @@ fn use_fixtures(
         let machine_spots = machines.iter().map(|(e, _, t)| (e, t.translation.truncate()));
         let tank_spots = tanks.iter().map(|(e, tank, t)| (e, tank, t.translation.truncate()));
         let blockade_spots = blockades.iter().map(|(e, _, t)| (e, t.translation.truncate()));
-        let Some((fixture, at)) = fixture_in_use(pos, loot_spots(&loot, &taken), machine_spots, tank_spots, blockade_spots) else {
+        let lucky_spots = lucky.iter().map(|(e, _, t)| (e, t.translation.truncate()));
+        let Some((fixture, at)) =
+            fixture_in_use(pos, loot_spots(&loot, &taken), machine_spots, tank_spots, blockade_spots, lucky_spots)
+        else {
             continue;
         };
 
@@ -547,6 +562,28 @@ fn use_fixtures(
                 let life = blockade.life();
                 raise(&mut commands, entity, &mut blockade, life, player.owner);
                 fx(&mut commands, FxKind::Spend(blockade.price), at + SPEND_RISE, 0.0, blockade.color());
+            }
+            Fixture::Lucky(entity) => {
+                let Ok((_, mut lucky, _)) = lucky.get_mut(entity) else { continue };
+                // The gun or Overdrive it rolled them, waiting: it goes into
+                // the slot in their hand (a gun they carry already is boosted
+                // where it is).
+                if let Some(prize) = lucky.waiting_for(player.owner) {
+                    grant_prize(prize, &mut perks, &mut health, &mut dash, &mut arsenal, &mut ability);
+                    lucky.clear_offer();
+                    commands.entity(entity).remove::<LuckyOffer>();
+                    fx(&mut commands, FxKind::Burst, pos, 0.0, prize.color());
+                    continue;
+                }
+                if !lucky.ready() || player.credits < LUCKY_PRICE {
+                    continue;
+                }
+                player.credits -= LUCKY_PRICE;
+                // Rolling at once, so nobody else pays for it this frame.
+                lucky.rolling = true;
+                lucky.prize = None;
+                commands.entity(entity).insert(LuckyRoll { left: LUCKY_ROLL, payer: player.owner });
+                fx(&mut commands, FxKind::Spend(LUCKY_PRICE), at + SPEND_RISE, 0.0, LUCKY_COLOR);
             }
         }
     }

@@ -42,6 +42,7 @@ use crate::guns::{GunKind, muzzle};
 use crate::hud::{self, HudSlot, Meter};
 use crate::mission::Alarm;
 use crate::net::{LocalId, LocalPlayer, authority};
+use crate::perks::{PerkKind, Perks};
 use crate::settings::config_file;
 use crate::skills::{BlackoutStats, SkillRanks};
 use crate::player::{Aim, Controls, HackAiming, LocalAim, MAX_SHIELD, PirateStatus, Player, move_players};
@@ -107,6 +108,9 @@ pub const RALLY_BOOST: f32 = 0.25;
 pub const RIOT_LIFE: f32 = 10.0;
 /// Seconds to recharge from empty to full.
 const RIOT_RECHARGE: f32 = 22.0;
+/// How much faster the ability recharges (cooldown, riot shield charge and
+/// bastion alike) with a Recharge perk that lasts the run.
+pub const RECHARGE_RATE: f32 = 2.0;
 /// Charge needed to raise it, so it can't be flickered on and off.
 const RIOT_MIN_CHARGE: f32 = 2.0;
 /// Half the shield's width, across the Bulwark's aim: room for a pirate or two behind.
@@ -886,7 +890,7 @@ fn use_abilities(
     time: Res<Time>,
     grid: Res<RoomGrid>,
     mut blackout: ResMut<Blackout>,
-    mut players: Query<(&Player, &mut Health, &Controls, &Transform, &Aim, &mut Ability, &Boons, &SkillRanks)>,
+    mut players: Query<(&Player, &mut Health, &Controls, &Transform, &Aim, &mut Ability, &Boons, &SkillRanks, Option<&Perks>)>,
     sentries: Query<(Entity, &Sentry, &Transform), Without<Player>>,
     riot_shields: Query<(Entity, &RiotShield)>,
     mines: Query<(Entity, &LeechMine, &PlantedAt)>,
@@ -900,10 +904,12 @@ fn use_abilities(
     // Which Bulwarks threw a bastion this frame, from where and how strong;
     // the crewmates around them are bubbled below.
     let mut bastions = Vec::new();
-    for (player, health, controls, transform, aim, mut ability, boons, ranks) in &mut players {
+    for (player, health, controls, transform, aim, mut ability, boons, ranks, perks) in &mut players {
         let health = &*health;
-        // Overclock speeds up the recharge, not the effect.
-        let rate = boons.cooldown_rate();
+        // Overclock speeds up the recharge, not the effect, and so does a
+        // Recharge that lasts the run (a survival lucky box's).
+        let lasting = perks.is_some_and(|p| p.lasting(PerkKind::Recharge));
+        let rate = boons.cooldown_rate() * if lasting { RECHARGE_RATE } else { 1.0 };
         // Only ticked while running, so a ready ability isn't resent every frame.
         if ability.cooldown > 0.0 {
             ability.cooldown = (ability.cooldown - dt * rate).max(0.0);

@@ -35,6 +35,8 @@ mod room;
 mod settings;
 mod skills;
 mod stats;
+mod survival;
+mod survival_view;
 mod trust;
 mod vault;
 
@@ -178,6 +180,7 @@ impl Plugin for GamePlugins {
             crew::CrewPlugin,
             (vault::VaultPlugin, challenge::ChallengePlugin, breach::BreachPlugin, boss::BossPlugin, stats::StatsPlugin, kiosk::KioskPlugin, trust::TrustPlugin),
             ordnance::OrdnancePlugin,
+            survival::SurvivalPlugin,
         ));
     }
 }
@@ -215,6 +218,7 @@ impl Plugin for ViewPlugins {
                 kiosk_view::KioskViewPlugin,
                 charge_view::ChargeViewPlugin,
                 trust::TrustFilesPlugin,
+                survival_view::SurvivalViewPlugin,
             ),
         ));
     }

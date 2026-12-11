@@ -14,6 +14,8 @@ pub const LABEL: Color = Color::srgb(0.58, 0.64, 0.78);
 pub const TEXT: Color = Color::srgb(0.92, 0.94, 1.0);
 pub const DIM: Color = Color::srgba(0.85, 0.9, 1.0, 0.5);
 pub const GOLD: Color = Color::srgb(1.0, 0.84, 0.3);
+/// A stat going up: an upgrade, a lucky box's boost.
+pub const UPGRADE: Color = Color::srgb(0.45, 1.0, 0.55);
 /// A meter that's recharging rather than ready.
 pub const SPENT: Color = Color::srgb(0.4, 0.45, 0.55);
 /// Widths of a stat row's label, meter and readout, so the rows line up

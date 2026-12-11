@@ -18,6 +18,7 @@ use crate::perks::PerkKind;
 use crate::player::{LocalAim, PirateStatus, Player};
 use crate::ring_view::AuraRing;
 use crate::room::TILE;
+use crate::survival::LuckyBox;
 use crate::PIXEL_SCALE;
 
 /// The machine stands on its tile with its head over the one behind: its
@@ -154,6 +155,7 @@ fn browsed(
     machines: &Query<(Entity, &VendingMachine, &Transform)>,
     tanks: &Query<(&AntimatterTank, &Transform)>,
     blockades: &Query<&Transform, With<Blockade>>,
+    lucky: &Query<&Transform, With<LuckyBox>>,
 ) -> Option<(Entity, PerkKind)> {
     let (player, health, transform, pick) = *player?;
     let pos = transform.translation.truncate();
@@ -170,7 +172,8 @@ fn browsed(
         .filter(|(a, _)| a.state != TankState::Spent)
         .map(|(_, t)| (None, t.translation.truncate()));
     let blockades = blockades.iter().map(|t| (None, t.translation.truncate()));
-    let machine = kiosk::nearest_fixture(pos, machines.chain(tanks).chain(blockades)).flatten()?;
+    let lucky = lucky.iter().map(|t| (None, t.translation.truncate()));
+    let machine = kiosk::nearest_fixture(pos, machines.chain(tanks).chain(blockades).chain(lucky)).flatten()?;
     Some((machine, pick.copied().unwrap_or_default().kind()))
 }
 
@@ -200,12 +203,13 @@ fn draw_vending(
     machines: Query<(Entity, &VendingMachine, &Transform)>,
     tanks: Query<(&AntimatterTank, &Transform)>,
     blockades: Query<&Transform, With<Blockade>>,
+    lucky: Query<&Transform, With<LuckyBox>>,
     mut icons: Query<(&ChildOf, &mut VendIcon, &mut Sprite, &mut Visibility), Without<VendScreen>>,
     mut screens: Query<(&ChildOf, &mut Sprite), With<VendScreen>>,
     mut countdowns: Query<(&ChildOf, &mut Text2d, &mut Visibility), (With<VendCountdown>, Without<VendIcon>)>,
 ) {
     let t = time.elapsed_secs();
-    let browsed = browsed(player, &loot, &machines, &tanks, &blockades);
+    let browsed = browsed(player, &loot, &machines, &tanks, &blockades, &lucky);
     let shown = |entity: Entity, transform: &Transform| on_glass(entity, transform.translation.truncate(), browsed, t);
     for (parent, mut icon, mut sprite, mut visibility) in &mut icons {
         let Ok((_, machine, transform)) = machines.get(parent.parent()) else { continue };

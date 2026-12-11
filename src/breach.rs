@@ -83,11 +83,23 @@ impl Breach {
 
 /// Host only: puts the sealed gate of `deck`'s vault room at `gate`.
 pub fn spawn_breach(commands: &mut Commands, gate: &GateSpot, deck: u8) {
+    spawn_gate(commands, gate, deck, BreachState::Sealed);
+}
+
+/// Host only: puts the gate of `deck`'s vault room at `gate` standing open
+/// from the start, with no keeper behind it: a survival deck's, so the room
+/// is just more floor to fight on, and every machine draws and walks the gate
+/// as open.
+pub fn spawn_open_gate(commands: &mut Commands, gate: &GateSpot, deck: u8) {
+    spawn_gate(commands, gate, deck, BreachState::Open);
+}
+
+fn spawn_gate(commands: &mut Commands, gate: &GateSpot, deck: u8, state: BreachState) {
     commands.spawn((
         Level,
         Replicated,
         Breach {
-            state: BreachState::Sealed,
+            state,
             tier: VaultTier::for_deck(deck),
             gate: gate.centre,
             vertical: gate.vertical,

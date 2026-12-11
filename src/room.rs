@@ -6,7 +6,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy_replicon::prelude::*;
 
 use crate::boss::{KeeperKind, spawn_keeper};
-use crate::breach::spawn_breach;
+use crate::breach::{spawn_breach, spawn_open_gate};
 use crate::challenge::Challenge;
 use crate::combat::{Health, Noise};
 use crate::deckgen::{self, Layout};
@@ -17,6 +17,7 @@ use crate::mission::MissionStatus;
 use crate::net::{NetMode, authority};
 use crate::perks::{PerkKind, spawn_pickup};
 use crate::player::{OFF_DECK, PirateStatus, Player, crew_spot, spawn_crew};
+use crate::survival::{LUCKY_BOXES, RunMode, spawn_lucky_box};
 use crate::vault::spawn_vault;
 use crate::{GameState, Level};
 
@@ -487,6 +488,7 @@ fn new_heist(mut heist: ResMut<Heist>, next: Option<Res<NextSeed>>) {
 fn sync_deck(
     mut commands: Commands,
     mode: Res<NetMode>,
+    run_mode: Res<RunMode>,
     heist: Res<Heist>,
     status: Option<Single<&MissionStatus>>,
     mut built: ResMut<BuiltDeck>,
@@ -521,7 +523,10 @@ fn sync_deck(
     let grid = build_grid(deckgen::generate(target.0, target.1, DECKS));
     // `breach.rs` opens the gate once the deck's `Breach` says so.
     if mode.is_authority() {
-        populate(&mut commands, &grid, target.0, target.1);
+        match *run_mode {
+            RunMode::Heist => populate(&mut commands, &grid, target.0, target.1),
+            RunMode::Survival => populate_survival(&mut commands, &grid, target.1),
+        }
         let mut spot = 0;
         for (player, health, mut transform) in &mut crew {
             let pos = if player.deck == target.1 && player.status == PirateStatus::Active && !health.is_dead() {
@@ -1060,6 +1065,77 @@ fn populate(commands: &mut Commands, grid: &RoomGrid, seed: u32, deck: u8) {
             }
         }
     }
+}
+
+/// A survival run's deck: its blockades and acid sprayers, one vending
+/// machine (see `survival_vending`), its anti-matter containers and
+/// `LUCKY_BOXES` lucky boxes (see `lucky_spots`),
+/// and nothing else. No loot, guards or perks: the rounds bring the guards.
+/// No vault or keeper, and the vault room's gate stands open: the room is
+/// just more floor to fight on. Host only.
+fn populate_survival(commands: &mut Commands, grid: &RoomGrid, deck: u8) {
+    spawn_open_gate(commands, &grid.gate, deck);
+    for spot in &grid.blockades {
+        spawn_blocker(commands, Blockade::of(spot.kind, spot.vertical, deck), spot.centre);
+    }
+    for (row, line) in grid.tiles.iter().enumerate() {
+        for (col, &ch) in line.iter().enumerate() {
+            let pos = grid.tile_center(col, row);
+            if ch == 'a' {
+                spawn_tank(commands, pos, deck);
+            }
+        }
+    }
+    if let Some(pos) = survival_vending(grid) {
+        spawn_vending(commands, pos, deck);
+    }
+    for pos in lucky_spots(grid, LUCKY_BOXES) {
+        spawn_lucky_box(commands, pos);
+    }
+}
+
+/// Where a survival deck's one vending machine stands: the deck's machine
+/// nearest where the crew arrives (the first in reading order on a tie), if
+/// it has any.
+fn survival_vending(grid: &RoomGrid) -> Option<Vec2> {
+    let mut best: Option<(Vec2, f32)> = None;
+    for (row, line) in grid.tiles.iter().enumerate() {
+        for (col, &ch) in line.iter().enumerate() {
+            let pos = grid.tile_center(col, row);
+            let d = pos.distance(grid.crew_spawn);
+            if ch == 'm' && best.is_none_or(|(_, b)| d < b) {
+                best = Some((pos, d));
+            }
+        }
+    }
+    best.map(|(pos, _)| pos)
+}
+
+/// Where a survival deck's `count` lucky boxes stand: on loot tiles outside
+/// the vault room, spread apart. Each in turn is the loot tile
+/// farthest from the crew's arrival and the boxes already placed (ties to
+/// the first in reading order), so the same layout always puts them in the
+/// same places. Fewer if there are fewer loot tiles.
+pub fn lucky_spots(grid: &RoomGrid, count: usize) -> Vec<Vec2> {
+    let mut free: Vec<Vec2> = grid
+        .tiles
+        .iter()
+        .enumerate()
+        .flat_map(|(row, line)| line.iter().enumerate().map(move |(col, &ch)| (col, row, ch)))
+        .filter(|&(_, _, ch)| LootKind::from_char(ch).is_some())
+        .map(|(col, row, _)| grid.tile_center(col, row))
+        .filter(|&pos| !grid.in_vault_room(pos))
+        .collect();
+    let mut placed: Vec<Vec2> = Vec::new();
+    while placed.len() < count && !free.is_empty() {
+        let gap = |p: Vec2| placed.iter().chain([&grid.crew_spawn]).map(|q| q.distance(p)).fold(f32::INFINITY, f32::min);
+        let (best, _) = free
+            .iter()
+            .enumerate()
+            .fold((0, f32::NEG_INFINITY), |(bi, bd), (i, &p)| if gap(p) > bd { (i, gap(p)) } else { (bi, bd) });
+        placed.push(free.remove(best));
+    }
+    placed
 }
 
 fn spawn_starfield(mut commands: Commands) {

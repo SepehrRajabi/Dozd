@@ -13,6 +13,7 @@ use crate::room::{DECKS, Heist, RoomGrid};
 use crate::settings::Settings;
 use crate::skills::{Progression, Track};
 use crate::stats::RunStats;
+use crate::survival::{RunMode, SurvivalStatus, heist_run};
 use crate::vault::VaultTier;
 use crate::{GameState, Rng};
 
@@ -38,6 +39,8 @@ const DECK_THREAT: f32 = 0.75;
 const BAR_ALARM: f32 = 0.04;
 /// Reinforcements won't pop out of a spawn point closer than this to any pirate.
 const SPAWN_CLEARANCE: f32 = 70.0;
+/// The alarm level of a lockdown: every guard on the station hunts the crew.
+const LOCKDOWN: f32 = 2.0;
 /// Each pirate who leaves early grows the final group's pool by this share of it.
 pub const CREW_BONUS_PER_LEAVER: f64 = 0.25;
 /// Height of a pirate's row in the results table: their portrait and the border.
@@ -71,7 +74,12 @@ impl Plugin for MissionPlugin {
             .add_systems(OnEnter(GameState::Lobby), spawn_status.run_if(authority))
             .add_systems(
                 Update,
-                (announce_alarm, run_waves, ride_lift, extraction, check_crew_wiped)
+                (
+                    // A survival run has no alarm to climb, lift or pads: its
+                    // rounds take their place (see `survival.rs`).
+                    (announce_alarm, run_waves, ride_lift, extraction).run_if(heist_run),
+                    check_crew_wiped,
+                )
                     .run_if(in_state(GameState::Playing))
                     .run_if(authority),
             )
@@ -144,7 +152,16 @@ impl Alarm {
 
     /// Every guard on the station is hunting you.
     pub fn lockdown(&self) -> bool {
-        self.level >= 2.0
+        self.level >= LOCKDOWN
+    }
+
+    /// Holds the station in lockdown, and no higher, as a survival run does
+    /// throughout. Only writes when it isn't already.
+    pub(crate) fn hold_lockdown(&mut self) {
+        if self.level != LOCKDOWN {
+            self.level = LOCKDOWN;
+            self.announced = LOCKDOWN as u32;
+        }
     }
 
     /// The first bar out of the vault: lockdown, and an immediate, bigger wave.
@@ -287,6 +304,8 @@ pub struct MissionStatus {
     /// Which heist layout, so clients build the same decks.
     pub seed: u32,
     pub deck: u8,
+    /// The host's run mode: picked in the lobby, then what's being played.
+    mode: RunMode,
     alarm: f32,
     /// The host's reinforcements setting, so every HUD tells the same story.
     reinforcements: bool,
@@ -409,6 +428,7 @@ impl MissionStatus {
             phase: GameState::Playing,
             seed: 0,
             deck: 0,
+            mode: RunMode::Heist,
             alarm: 0.0,
             reinforcements: false,
             next_wave: 0.0,
@@ -436,13 +456,15 @@ fn reset_mission(
     mut banner: ResMut<Banner>,
     mut settlement: ResMut<Settlement>,
     mode: Res<NetMode>,
+    run_mode: Res<RunMode>,
 ) {
     *alarm = Alarm::default();
     *extraction = Extraction::default();
     *lift = Lift::default();
     *settlement = Settlement::default();
-    let text = match *mode {
-        NetMode::Solo => "Crack each deck's vault, ride the lift down to richer ones, or hold a pad to get out",
+    let text = match (*run_mode, &*mode) {
+        (RunMode::Survival, _) => "SURVIVAL  -  hold out against rounds of guards. Lucky boxes sell MK II guns and perks for the run",
+        (RunMode::Heist, NetMode::Solo) => "Crack each deck's vault, ride the lift down to richer ones, or hold a pad to get out",
         _ => "The lift waits for the whole crew. Leave by a pad early and keep only your own haul; \
               the crew who finish split theirs, +25% per leaver",
     };
@@ -463,6 +485,7 @@ fn reinforcements_on(settings: &Settings, mode: &NetMode) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn publish_status(
     mode: Res<NetMode>,
+    run_mode: Res<RunMode>,
     state: Res<State<GameState>>,
     heist: Res<Heist>,
     alarm: Res<Alarm>,
@@ -478,6 +501,7 @@ fn publish_status(
         phase: *state.get(),
         seed: heist.seed,
         deck: heist.deck,
+        mode: *run_mode,
         alarm: alarm.level,
         reinforcements: reinforcements_on(&settings, &mode),
         // Whole seconds are all the HUD shows; avoids replicating every frame.
@@ -502,6 +526,11 @@ impl MissionStatus {
     /// Where the host is: lobby, mid-run or on the results screen.
     pub fn phase(&self) -> GameState {
         self.phase
+    }
+
+    /// The host's run mode, heist or survival.
+    pub fn mode(&self) -> RunMode {
+        self.mode
     }
 }
 
@@ -580,15 +609,7 @@ fn run_waves(
         .filter(|(_, h, p)| !h.is_dead() && p.status == PirateStatus::Active)
         .map(|(t, _, _)| t.translation.truncate())
         .collect();
-    let mut points: Vec<Vec2> = grid
-        .spawn_points
-        .iter()
-        .copied()
-        .filter(|p| crew.iter().all(|c| p.distance(*c) > SPAWN_CLEARANCE))
-        .collect();
-    if points.is_empty() {
-        points = grid.spawn_points.clone();
-    }
+    let points = entry_points(&grid, &crew);
 
     // Everyone who set out from the lobby, fallen or gone: the station sizes
     // its response to the crew it saw come aboard.
@@ -605,6 +626,18 @@ fn run_waves(
         spawn_enemy(&mut commands, kind, pos, true);
         fx(&mut commands, FxKind::Burst, pos, 0.0, Color::srgb(1.0, 0.3, 0.2));
     }
+}
+
+/// Where guards sent in come aboard: the deck's spawn points clear of
+/// every pirate at `crew`, or all of them if none are.
+pub(crate) fn entry_points(grid: &RoomGrid, crew: &[Vec2]) -> Vec<Vec2> {
+    let points: Vec<Vec2> = grid
+        .spawn_points
+        .iter()
+        .copied()
+        .filter(|p| crew.iter().all(|c| p.distance(*c) > SPAWN_CLEARANCE))
+        .collect();
+    if points.is_empty() { grid.spawn_points.clone() } else { points }
 }
 
 fn standing_on(grid: &RoomGrid, transform: &Transform, tile: char) -> bool {
@@ -934,7 +967,11 @@ fn update_alarm_hud(
     }
 
     let left_early = local.is_some_and(|p| p.left_early);
-    deck.set_if_neq(Text(format!("DECK {}/{DECKS}", status.deck + 1)));
+    let survival = status.mode == RunMode::Survival;
+    // Survival holds one deck, and sends its guards by rounds (shown in its
+    // own panel), not alarm waves.
+    let place = if survival { "SURVIVAL".to_string() } else { format!("DECK {}/{DECKS}", status.deck + 1) };
+    deck.set_if_neq(Text(place));
     let (content, tint) = if left_early && status.phase == GameState::Playing {
         ("GOT OUT", hud::GOLD)
     } else if status.alarm <= 0.0 {
@@ -950,7 +987,9 @@ fn update_alarm_hud(
     }
     color.set_if_neq(TextColor(tint));
 
-    let waves = if left_early {
+    let waves = if survival {
+        "every guard hunts you".into()
+    } else if left_early {
         "watching the crew".into()
     } else if status.alarm <= 0.0 {
         String::new()
@@ -1165,8 +1204,30 @@ fn outcome(seat: Option<Seat>, tally: Tally, split: Settlement) -> Outcome {
     }
 }
 
+/// How a survival run went: it always ends with the crew overrun, and banks
+/// nothing, so it's only the rounds held that count.
+fn survival_outcome(survived: u16, crew: usize) -> Outcome {
+    let rounds = if survived == 1 { "1 round".to_string() } else { format!("{survived} rounds") };
+    let who = if crew > 1 { "The crew" } else { "You" };
+    Outcome {
+        title: "OVERRUN",
+        color: Color::srgb(1.0, 0.35, 0.35),
+        detail: format!("{who} held out for {rounds}"),
+        lines: vec!["Survival banks nothing: the haul was for the lucky boxes".into()],
+    }
+}
+
 /// The local pirate's results from what's replicated so far.
-fn current_outcome(status: Option<&MissionStatus>, players: &Query<(&Player, Has<LocalPlayer>)>) -> Outcome {
+fn current_outcome(
+    status: Option<&MissionStatus>,
+    survival: Option<&SurvivalStatus>,
+    players: &Query<(&Player, Has<LocalPlayer>)>,
+) -> Outcome {
+    if let (Some(status), Some(survival)) = (status, survival)
+        && status.mode == RunMode::Survival
+    {
+        return survival_outcome(survival.survived, players.iter().count());
+    }
     let mut tally = Tally::default();
     let mut seat = None;
     for (player, local) in players {
@@ -1190,12 +1251,13 @@ fn spawn_results(
     mut commands: Commands,
     mode: Res<NetMode>,
     status: Option<Single<&MissionStatus>>,
+    survival: Option<Single<&SurvivalStatus>>,
     players: Query<(&Player, Has<LocalPlayer>)>,
 ) {
     // Online, the crew regroups in the lobby, where classes can change hands.
     let again = if *mode == NetMode::Solo { "run it again" } else { "back to the lobby" };
     // `update_results` keeps this in step as the settlement arrives.
-    let shown = current_outcome(status.map(Single::into_inner), &players);
+    let shown = current_outcome(status.map(Single::into_inner), survival.map(Single::into_inner), &players);
 
     commands.spawn((
         DespawnOnExit(GameState::Over),
@@ -1258,8 +1320,10 @@ fn spawn_results(
 
 /// Rewrites the results as replication catches up: on a client the payouts
 /// and split can land a moment after the run ends.
+#[allow(clippy::type_complexity)]
 fn update_results(
     status: Option<Single<&MissionStatus>>,
+    survival: Option<Single<&SurvivalStatus>>,
     players: Query<(&Player, Has<LocalPlayer>)>,
     panel: Option<Single<&mut BorderColor, With<ResultsPanel>>>,
     title: Option<Single<(&mut Text, &mut TextColor), With<ResultsTitle>>>,
@@ -1269,7 +1333,7 @@ fn update_results(
     let (Some(mut panel), Some(title), Some(mut detail), Some(mut breakdown)) = (panel, title, detail, breakdown) else {
         return;
     };
-    let shown = current_outcome(status.map(Single::into_inner), &players);
+    let shown = current_outcome(status.map(Single::into_inner), survival.map(Single::into_inner), &players);
     panel.top = shown.color;
     let (mut title, mut color) = title.into_inner();
     if title.0 != shown.title {
@@ -1591,6 +1655,13 @@ mod tests {
         let solo = outcome(seat(Finished, 3000, 3000), tally, Settlement::default());
         assert_eq!(solo.title, "EXTRACTED");
         assert_eq!(solo.detail, "You got out with 3,000 cr from deck 2");
+    }
+
+    #[test]
+    fn survival_results_count_the_rounds_held() {
+        let solo = survival_outcome(1, 1);
+        assert_eq!((solo.title, solo.detail.as_str()), ("OVERRUN", "You held out for 1 round"));
+        assert_eq!(survival_outcome(7, 3).detail, "The crew held out for 7 rounds");
     }
 
     fn stats(slot: u8, class: PirateClass) -> PirateStats {

@@ -24,16 +24,18 @@ use crate::class::{Loadout, Loadouts, PirateClass};
 use crate::combat::{CrewHit, Health, Team};
 use crate::deckgen::{COLS, ROWS};
 use crate::enemies::{AiState, Enemy, EnemyLook};
-use crate::guns::GunKind;
+use crate::guns::{Arsenal, GunKind};
+use crate::kiosk::KIOSK_REACH;
 use crate::mission::{Alarm, Fate, Settlement};
 use crate::net::{HOST_ID, NetMode, PlayerInput, StartSession};
 use crate::player::{Controls, CrewSize, PirateStatus, Player};
 use crate::skills::{SkillPath, SkillRanks};
 use crate::room::{DECKS, FlowField, Heist, NextSeed, RoomGrid, TILE};
+use crate::survival::{LUCKY_PRICE, LuckyBox, RunMode, SurvivalStatus};
 use crate::vault::{VAULT_REACH, Vault};
 use crate::{GamePlugins, GameState, Rng};
 
-const USAGE: &str = "usage: dozd headless [--seed N] [--runs N] [--crew 1-8] [--class gunner|engineer|bulwark|hacker|doctor|mixed] \
+const USAGE: &str = "usage: dozd headless [--seed N] [--runs N] [--mode heist|survival] [--crew 1-8] [--class gunner|engineer|bulwark|hacker|doctor|mixed] \
                       [--passive NAME] [--active NAME] [--skill PATH=RANK]... [--gun NAME]... [--bot random|idle] [--boss hands|stalker|brute|prism|mixed] [--time SECS] [--hz N] [--csv] [--quiet] [--trace]";
 // Column docs: tools/README.md. Keep these headers in sync with that table.
 const CSV_HEADER: &str = "class,run,seed,ending,extracted,left_early,dead,still_in,deck,decks,credits,payout,\
@@ -122,6 +124,8 @@ pub struct Config {
     /// Seed of the first run; run `i` plays `seed + i`, so any run can be replayed alone.
     pub seed: u32,
     pub runs: u32,
+    /// Heists, or survival runs.
+    pub mode: RunMode,
     pub crew: u8,
     /// Every bot's class; `None` alternates through them.
     pub class: Option<PirateClass>,
@@ -158,6 +162,7 @@ impl Config {
                 .unwrap_or_default()
                 .subsec_nanos(),
             runs: 1,
+            mode: RunMode::Heist,
             crew: 1,
             class: None,
             passive: None,
@@ -184,6 +189,14 @@ impl Config {
                 "--runs" => {
                     let raw = value()?;
                     config.runs = raw.parse().ok().filter(|&n| n > 0).ok_or_else(|| bad(raw))?;
+                }
+                "--mode" => {
+                    let raw = value()?;
+                    config.mode = match raw.as_str() {
+                        "heist" => RunMode::Heist,
+                        "survival" => RunMode::Survival,
+                        _ => return Err(bad(raw)),
+                    };
                 }
                 "--crew" => {
                     let raw = value()?;
@@ -367,6 +380,8 @@ struct Kite {
 /// deck, or its vault gate opening).
 #[derive(Default)]
 struct Nav {
+    /// In survival: each lucky box, and paths to it.
+    boxes: Vec<(Vec2, FlowField)>,
     /// The heist's `(seed, deck)` these timers are for.
     deck: Option<(u32, u8)>,
     vault: Option<(Vec2, FlowField)>,
@@ -437,8 +452,9 @@ pub fn run(config: Config) {
     let step = Duration::from_secs_f32(1.0 / config.hz);
     // With --csv/--trace, stdout is pure data (for piping/redirecting); status goes to stderr instead.
     let banner = format!(
-        "headless: {} run(s) from seed {}, crew {} ({}), {:?} bots, {} Hz, limit {}s",
+        "headless: {} {} run(s) from seed {}, crew {} ({}), {:?} bots, {} Hz, limit {}s",
         config.runs,
+        config.mode.name().to_lowercase(),
         config.seed,
         config.crew,
         config.class.map_or("mixed", PirateClass::name),
@@ -478,6 +494,7 @@ pub fn run(config: Config) {
     .add_plugins(GamePlugins)
     .insert_resource(CrewSize(config.crew))
     .insert_resource(config.loadouts())
+    .insert_resource(config.mode)
     .insert_resource(config)
     .init_resource::<Batch>()
     .init_resource::<BotRng>()
@@ -602,8 +619,9 @@ fn drive_bots(
     config: Res<Config>,
     mut batch: ResMut<Batch>,
     mut rng: ResMut<BotRng>,
-    mut pirates: Query<(Entity, &Player, &Transform, &Health, &mut Controls, Option<&mut Bot>)>,
+    mut pirates: Query<(Entity, &Player, &Transform, &Health, &Arsenal, &mut Controls, Option<&mut Bot>)>,
     enemies: Query<(Entity, &Transform, &Health, &Team, &EnemyLook), With<Enemy>>,
+    lucky: Query<(&LuckyBox, &Transform)>,
     grid: Option<Res<RoomGrid>>,
     heist: Res<Heist>,
     vaults: Query<&Vault>,
@@ -652,6 +670,10 @@ fn drive_bots(
         nav.pad = Spot::find(&grid, '=');
         nav.gate = None;
     }
+    if new_deck || nav.boxes.len() != lucky.iter().count() {
+        nav.boxes = lucky.iter().filter_map(|(_, t)| toward(t.translation.truncate())).collect();
+    }
+    let survival = config.mode == RunMode::Survival;
     if nav.gate.is_none() {
         nav.gate = breach.and_then(|b| toward(b.outside));
     }
@@ -729,7 +751,7 @@ fn drive_bots(
     // Whether everyone meaning to leave together is at the pad (or has given up waiting).
     let gathered = give_up_lift
         || nav.pad.as_ref().is_none_or(|pad| {
-            pirates.iter().all(|(_, player, transform, health, _, bot)| {
+            pirates.iter().all(|(_, player, transform, health, _, _, bot)| {
                 let leaving_alone = bot.is_some_and(|b| b.bail || b.leave_on == Some(heist.deck));
                 player.status != PirateStatus::Active
                     || health.is_dead()
@@ -739,7 +761,7 @@ fn drive_bots(
         });
 
     let rng = &mut rng.0;
-    for (entity, player, transform, health, mut controls, bot) in &mut pirates {
+    for (entity, player, transform, health, arsenal, mut controls, bot) in &mut pirates {
         let Some(mut bot) = bot else {
             // From the run's seed and the pirate's slot alone, so it replays exactly.
             let mut roll = Rng::new(config.run_seed(batch.run) ^ (player.slot as u32 + 1).wrapping_mul(0x5EED_1EAF));
@@ -768,7 +790,8 @@ fn drive_bots(
                     bot.orbit = -bot.orbit;
                 }
             }
-            bot.bail |= health.current < health.max * HURT;
+            // In survival there's nowhere to bail to.
+            bot.bail |= !survival && health.current < health.max * HURT;
 
             let nearest = guards
                 .iter()
@@ -902,7 +925,19 @@ fn drive_bots(
                     field.step(&grid, pos).unwrap_or((*g - pos).normalize_or_zero())
                 }
             };
-            let goal = if bot.bail {
+            // In survival: back to a lucky box holding a gun it rolled them,
+            // to take it (E is always held), or off to a ready one with the
+            // credits for a roll; otherwise the rounds come to them.
+            let box_at = |at: Vec2| lucky.iter().find(|(_, t)| t.translation.truncate().distance(at) < 1.0).map(|(b, _)| *b);
+            let wanted = |(at, _): &&(Vec2, FlowField)| {
+                box_at(*at).is_some_and(|b| b.waiting_for(player.owner).is_some() || (b.ready() && player.credits >= LUCKY_PRICE))
+            };
+            let lucky_box = nav.boxes.iter().filter(wanted).min_by(|a, b| a.0.distance(pos).total_cmp(&b.0.distance(pos)));
+            let goal = if survival {
+                lucky_box.map(|(at, field)| {
+                    if at.distance(pos) <= KIOSK_REACH * 0.5 { Vec2::ZERO } else { field.step(&grid, pos).unwrap_or((*at - pos).normalize_or_zero()) }
+                })
+            } else if bot.bail {
                 pad.map(|p| p.steer(&grid, pos))
             } else if breaching {
                 nav.gate.as_ref().map(to_gate)
@@ -927,6 +962,11 @@ fn drive_bots(
                 _ => bot.heading,
             };
             let aim = target.unwrap_or(pos + bot.heading * 40.0);
+            // In survival, a gun in hand with nothing left to load is swapped
+            // for the next: there's no getting out to wait for ammo.
+            let gun = arsenal.in_hand();
+            let dry = survival && gun.ammo == 0 && gun.spare == Some(0);
+            let next = (arsenal.current() + 1) % arsenal.carried().count().max(1);
             PlayerInput {
                 movement,
                 aim,
@@ -935,7 +975,7 @@ fn drive_bots(
                 // Never off the lift or pad: dashing standing still goes toward the aim.
                 dash: movement != Vec2::ZERO && rng.unit() < 0.01,
                 reload: rng.unit() < 0.002,
-                slot: (rng.unit() < 0.004).then(|| (rng.unit() * 4.0) as u8 % 4),
+                slot: if dry { Some(next as u8) } else { (rng.unit() < 0.004).then(|| (rng.unit() * 4.0) as u8 % 4) },
                 cycle: 0,
                 interact: true,
                 interact_held: true,
@@ -1019,7 +1059,8 @@ fn next_run(
     alarm: Res<Alarm>,
     settlement: Res<Settlement>,
     challenges: Res<ChallengeLog>,
-    players: Query<(&Player, &Health)>,
+    players: Query<(&Player, &Health, &Arsenal)>,
+    survival: Query<&SurvivalStatus>,
     mut exit: MessageWriter<AppExit>,
 ) {
     match state.get() {
@@ -1038,10 +1079,13 @@ fn next_run(
     let (mut extracted, mut left, mut dead, mut active) = (0, 0, 0, 0);
     let (mut haul, mut paid, mut deck) = (0, 0, 0);
     let mut crew: Vec<_> = players.iter().collect();
-    crew.sort_by_key(|(p, _)| p.slot);
+    crew.sort_by_key(|(p, ..)| p.slot);
     let mut pirates = Vec::new();
     let mut pirate_kills = Vec::new();
-    for (player, health) in crew {
+    // Lucky boxes' guns carried at the end, in survival.
+    let mut boosted = Vec::new();
+    for (player, health, arsenal) in crew {
+        boosted.extend(arsenal.carried().filter(|g| g.boosted).map(|g| g.name()));
         // Settlement (`Fate`) doesn't tell the dead from those still in when time ran out.
         let fate = match Fate::of(player) {
             Fate::Finished => 'F',
@@ -1075,6 +1119,11 @@ fn next_run(
         }
     }
     let ending = if batch.timed_out { "TIMEOUT" } else { "OVER" };
+    // The rounds a survival run got through, and its MK II guns.
+    let rounds = survival.iter().next().map_or(String::new(), |s| {
+        let guns = if boosted.is_empty() { String::new() } else { format!(" ({})", boosted.join(", ")) };
+        format!("rounds {} survived, {} MK II{guns}  ", s.survived, boosted.len())
+    });
     let seconds = batch.ticks as f32 / config.hz;
     let [silver, gold, platinum] = batch.bars;
     let join = |values: [String; KINDS]| values.join(",");
@@ -1105,7 +1154,7 @@ fn next_run(
             "run {:>3}  seed {:>10}  {ending:<7}  {:<34}  deck {}/{DECKS}  bars {silver}/{gold}/{platinum}  \
              carried {haul:>5} cr  paid {paid:>5} cr  kills {:>2} ({pirate_kills})  alarm {:.1}  \
              challenges {ch_completed}/{ch_offered} done, {ch_failed} failed, boost {reward_secs:.0}s  \
-             keepers {keepers}/{breaches} in {keeper_secs:.0}s, {keeper_deaths} lost  {seconds:>6.1}s",
+             keepers {keepers}/{breaches} in {keeper_secs:.0}s, {keeper_deaths} lost  {rounds}{seconds:>6.1}s",
             batch.run + 1,
             config.run_seed(batch.run),
             outcome.join(", "),
@@ -1194,6 +1243,15 @@ mod tests {
 
     fn args(raw: &[&str]) -> Vec<String> {
         raw.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn the_mode_option_picks_heist_or_survival() {
+        assert_eq!(parse(&[]).unwrap().mode, RunMode::Heist);
+        assert_eq!(parse(&args(&["--mode", "survival"])).unwrap().mode, RunMode::Survival);
+        assert_eq!(parse(&args(&["--mode", "heist"])).unwrap().mode, RunMode::Heist);
+        assert!(parse(&args(&["--mode", "horde"])).is_err());
+        assert!(parse(&args(&["--mode"])).is_err());
     }
 
     #[test]

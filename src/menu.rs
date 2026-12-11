@@ -27,6 +27,7 @@ use crate::perks::PerkKind;
 use crate::player::Player;
 use crate::settings::{Settings, read_config, write_config};
 use crate::skills::{BuyError, Part, Progress, Progression, SkillPath, Track, carries};
+use crate::survival::{LUCKY_COLOR, LUCKY_PRICE, RunMode};
 use crate::vault::Vault;
 use crate::hud::{self, HudSlot};
 use crate::room;
@@ -81,6 +82,7 @@ impl Plugin for MenuPlugin {
             .add_systems(OnExit(GameState::Lobby), hide_cursor)
             .add_systems(OnEnter(GameState::Playing), unzoom)
             .add_systems(OnEnter(MenuScreen::Main), main_screen)
+            .add_systems(OnEnter(MenuScreen::Solo), solo_screen)
             .add_systems(OnEnter(MenuScreen::Multiplayer), multiplayer_screen)
             .add_systems(OnEnter(MenuScreen::Extras), extras_screen)
             .add_systems(OnEnter(MenuScreen::Enemies), enemies_screen)
@@ -95,6 +97,7 @@ impl Plugin for MenuPlugin {
                     edit_fields,
                     draw_fields,
                     update_host_hint,
+                    show_solo_hint,
                     back_on_escape,
                     scroll_codex,
                     update_setting_values.run_if(resource_changed::<Settings>),
@@ -137,6 +140,7 @@ impl Plugin for MenuPlugin {
                 Update,
                 (
                     update_lobby,
+                    update_lobby_mode,
                     update_server_key,
                     equip_bought_guns,
                     send_lobby_loadout.run_if(resource_changed::<LocalLoadout>),
@@ -157,6 +161,8 @@ impl Plugin for MenuPlugin {
 enum MenuScreen {
     #[default]
     Main,
+    /// A solo raid or survival.
+    Solo,
     /// Host or join.
     Multiplayer,
     Host,
@@ -183,7 +189,9 @@ impl MenuScreen {
 
 #[derive(Component, Event, Clone, Copy, PartialEq, Eq, Debug)]
 enum MenuCommand {
-    Solo,
+    /// A solo run of this mode.
+    Solo(RunMode),
+    OpenSolo,
     OpenMultiplayer,
     OpenHost,
     OpenJoin,
@@ -211,6 +219,8 @@ enum MenuCommand {
     CopyKey,
     /// A joiner waiting in the lobby drops into the crew's run.
     JoinRun,
+    /// The host switches the next run between a heist and survival.
+    ToggleMode,
 }
 
 /// What the player typed last time, so hosting or rejoining is one click,
@@ -744,11 +754,26 @@ fn corner_note(text: impl Into<String>) -> impl Bundle {
     )
 }
 
+/// Under the solo menu's buttons while a mode is hovered: what that run
+/// is. Out of the layout otherwise, so it only takes room while it's read.
+#[derive(Component)]
+struct SoloHint;
+
+/// What a run of `mode` is, in a line.
+fn mode_hint(mode: RunMode) -> String {
+    match mode {
+        RunMode::Heist => "Crack each deck's vault, ride the lift down, and get out with the haul".into(),
+        RunMode::Survival => {
+            format!("Hold one deck against ever bigger rounds of guards. Lucky boxes: {LUCKY_PRICE} cr a roll")
+        }
+    }
+}
+
 fn main_screen(mut commands: Commands, assets: Res<AssetServer>, loadout: Res<LocalLoadout>) {
     let root = screen_root(&mut commands, &assets, MenuScreen::Main);
     let loadout_label = format!("LOADOUT: {}", loadout.0.class.name());
     commands.entity(root).with_children(|parent| {
-        parent.spawn(button("SOLO RAID", MenuCommand::Solo));
+        parent.spawn(button("SOLO", MenuCommand::OpenSolo));
         parent.spawn(button("MULTIPLAYER", MenuCommand::OpenMultiplayer));
         parent.spawn(button(&loadout_label, MenuCommand::OpenLoadout));
         parent.spawn(button("EXTRAS", MenuCommand::OpenExtras));
@@ -757,6 +782,17 @@ fn main_screen(mut commands: Commands, assets: Res<AssetServer>, loadout: Res<Lo
         parent.spawn(status_line());
         // On two lines: as one, it would reach under a long notice.
         parent.spawn(corner_note(format!("LAN co-op for up to {} pirates\n{VERSION}", PirateClass::ALL.len())));
+    });
+}
+
+fn solo_screen(mut commands: Commands, assets: Res<AssetServer>) {
+    let root = screen_root(&mut commands, &assets, MenuScreen::Solo);
+    commands.entity(root).with_children(|parent| {
+        parent.spawn(label("SOLO", 24.0, GOLD));
+        parent.spawn(button("RAID", MenuCommand::Solo(RunMode::Heist)));
+        parent.spawn(button("SURVIVAL", MenuCommand::Solo(RunMode::Survival)));
+        parent.spawn(button("BACK", MenuCommand::Back));
+        parent.spawn((SoloHint, label("", 13.0, DIM), Node { display: Display::None, ..default() }));
     });
 }
 
@@ -1139,7 +1175,7 @@ const BUTTON_CHOSEN: Color = Color::srgb(0.2, 0.16, 0.07);
 const SKILL_MESSAGE_TIME: f32 = 2.5;
 
 /// A number a rank raises, once it has: bright green, like a pickup.
-const UPGRADE: Color = Color::srgb(0.45, 1.0, 0.55);
+const UPGRADE: Color = hud::UPGRADE;
 /// The note on a path whose ability isn't the one picked.
 const NEEDS: Color = Color::srgb(1.0, 0.62, 0.4);
 
@@ -2477,13 +2513,18 @@ fn run_menu_command(
     mut next_state: ResMut<NextState<GameState>>,
     mut loadout: ResMut<LocalLoadout>,
     (clipboard, mut copied, status): (Option<ResMut<Clipboard>>, ResMut<CopyFeedback>, Option<Single<&MissionStatus>>),
-    (identity, server): (Option<Res<Identity>>, Option<Res<ServerKey>>),
+    (identity, server, mut run_mode): (Option<Res<Identity>>, Option<Res<ServerKey>>, ResMut<RunMode>),
 ) {
     let joining = matches!(*mode, NetMode::Join { .. });
+    let mid_run = status.as_ref().is_some_and(|s| s.phase() != GameState::Lobby);
     let field = |kind: FieldKind| fields.iter().find(|f| f.kind == kind).map(|f| f.value.clone()).unwrap_or_default();
 
     match *command {
-        MenuCommand::Solo => commands.trigger(StartSession(NetMode::Solo)),
+        // Set every time, as the mode outlasts the run it was picked for.
+        MenuCommand::Solo(picked) => {
+            run_mode.set_if_neq(picked);
+            commands.trigger(StartSession(NetMode::Solo));
+        }
         MenuCommand::OpenHost => {
             notice.0 = None;
             screen.set(MenuScreen::Host);
@@ -2498,6 +2539,7 @@ fn run_menu_command(
         }
         // The loadout screen's own: see `skill_actions`.
         MenuCommand::ShowTab(_) | MenuCommand::BuySkill(_) => {}
+        MenuCommand::OpenSolo => screen.set(MenuScreen::Solo),
         MenuCommand::OpenMultiplayer => screen.set(MenuScreen::Multiplayer),
         MenuCommand::OpenExtras => screen.set(MenuScreen::Extras),
         MenuCommand::OpenPerks => screen.set(MenuScreen::Perks),
@@ -2561,6 +2603,11 @@ fn run_menu_command(
         },
         MenuCommand::Leave => commands.trigger(EndSession(None)),
         MenuCommand::JoinRun => commands.trigger(JoinRun),
+        // The host's, and only while the crew is in the lobby: the run under
+        // way keeps the mode it started with.
+        MenuCommand::ToggleMode if !matches!(*mode, NetMode::Host { .. }) => {}
+        MenuCommand::ToggleMode if mid_run => {}
+        MenuCommand::ToggleMode => *run_mode = run_mode.next(),
         MenuCommand::CopyCode => {
             // The host screen's code before hosting starts, else the session's.
             let code = match (host_code.iter().next(), &*mode) {
@@ -3324,12 +3371,51 @@ struct ServerKeyText;
 #[derive(Component)]
 struct TrustNote;
 
-/// A lobby button that only shows some of the time: START while the crew is
-/// all in the lobby, JOIN RUN while a joiner here could drop into a run.
+/// A lobby button that only shows some of the time: START and the host's
+/// MODE while the crew is all in the lobby, JOIN RUN while a joiner here could
+/// drop into a run.
 #[derive(Component, PartialEq, Eq)]
 enum LobbyButton {
     Start,
     JoinRun,
+    Mode,
+}
+
+/// The run mode the lobby shows: on the host's MODE button, or for a joiner,
+/// the host's pick.
+#[derive(Component)]
+struct ModeText;
+
+/// What the mode the lobby shows is, in a line.
+#[derive(Component)]
+struct ModeHint;
+
+/// "MODE: SURVIVAL", and in what colour.
+fn mode_label(mode: RunMode) -> (String, Color) {
+    let color = match mode {
+        RunMode::Heist => TEXT,
+        RunMode::Survival => LUCKY_COLOR,
+    };
+    (format!("MODE: {}", mode.name()), color)
+}
+
+/// The host's MODE button, which switches the next run's mode; or on a
+/// joiner, the same box, inert, showing the host's pick.
+fn mode_box(hosting: bool) -> impl Bundle {
+    let (text, color) = mode_label(RunMode::default());
+    (
+        Node {
+            width: Val::Px(320.0),
+            height: Val::Px(46.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            border: UiRect::all(Val::Px(2.0)),
+            ..default()
+        },
+        BackgroundColor(if hosting { BUTTON } else { Color::NONE }),
+        BorderColor::all(GOLD_FAINT),
+        children![(ModeText, Text::new(text), TextFont::from_font_size(20.0), TextColor(color))],
+    )
 }
 
 /// What to call the first pirate in the roster still choosing a class, if any.
@@ -3402,8 +3488,10 @@ fn lobby_screen(
                 .with_children(|buttons| {
                     // Shown by `update_lobby`, as the host's phase changes under the screen.
                     if hosting {
+                        buttons.spawn((mode_box(true), Button, Hovered::default(), MenuCommand::ToggleMode, LobbyButton::Mode));
                         buttons.spawn((button("START", MenuCommand::StartRun), LobbyButton::Start));
                     } else {
+                        buttons.spawn(mode_box(false));
                         buttons.spawn((button("JOIN RUN", MenuCommand::JoinRun), LobbyButton::JoinRun));
                     }
                     // ESC takes two presses to leave (see `leave_on_escape`).
@@ -3411,6 +3499,7 @@ fn lobby_screen(
                     buttons.spawn(keyed_button(leave, MenuCommand::Leave, "ESC", "SELECT"));
                 });
             parent.spawn((LobbyHint, label("", 15.0, DIM)));
+            parent.spawn((ModeHint, label("", 13.0, DIM)));
             parent.spawn(status_line());
             parent.spawn(corner_note(VERSION));
             // Across from the build, clear of the buttons and notices in the
@@ -3538,7 +3627,7 @@ fn update_lobby(
     let joiner = matches!(*mode, NetMode::Join { .. });
     for (button, mut node) in &mut buttons {
         let shown = match button {
-            LobbyButton::Start => phase == GameState::Lobby,
+            LobbyButton::Start | LobbyButton::Mode => phase == GameState::Lobby,
             LobbyButton::JoinRun => joiner && phase == GameState::Playing,
         };
         let display = if shown { Display::Flex } else { Display::None };
@@ -3590,6 +3679,48 @@ fn update_lobby(
     };
     if hint.0 != content {
         hint.0 = content;
+    }
+}
+
+/// Shows the next run's mode in the lobby: the host's own pick on its MODE
+/// button, and the host's, as it last told us, on a joiner's.
+fn update_lobby_mode(
+    mode: Res<NetMode>,
+    run_mode: Res<RunMode>,
+    status: Option<Single<&MissionStatus>>,
+    mut label: Single<(&mut Text, &mut TextColor), (With<ModeText>, Without<ModeHint>)>,
+    mut hint: Single<&mut Text, (With<ModeHint>, Without<ModeText>)>,
+) {
+    let shown = match *mode {
+        NetMode::Join { .. } => status.map_or(RunMode::default(), |s| s.mode()),
+        _ => *run_mode,
+    };
+    let (text, color) = mode_label(shown);
+    if label.0.0 != text {
+        label.0.0 = text;
+    }
+    label.1.set_if_neq(TextColor(color));
+    let line = mode_hint(shown);
+    if hint.0 != line {
+        hint.0 = line;
+    }
+}
+
+/// Says what a solo run is while its button on the solo menu is hovered.
+fn show_solo_hint(buttons: Query<(&MenuCommand, &Hovered)>, hint: Option<Single<(&mut Text, &mut Node), With<SoloHint>>>) {
+    let Some(hint) = hint else { return };
+    let (mut text, mut node) = hint.into_inner();
+    let hovered = buttons.iter().find_map(|(command, hovered)| match command {
+        MenuCommand::Solo(mode) if hovered.get() => Some(*mode),
+        _ => None,
+    });
+    let line = hovered.map(mode_hint).unwrap_or_default();
+    if text.0 != line {
+        text.0 = line;
+    }
+    let display = if hovered.is_some() { Display::Flex } else { Display::None };
+    if node.display != display {
+        node.display = display;
     }
 }
 

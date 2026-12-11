@@ -52,11 +52,25 @@ credits; the final group each get `round((pool + bonus) / finishers)`; dead
 and still-in pirates get 0, and on a wipe `pool` and `bonus` are 0.
 
 Every row also implicitly reflects whatever else was passed to `headless`
-that run (`--crew`, `--gun`, `--bot`, `--boss`, `--hz`, `--time`) — those aren't repeated per
+that run (`--mode`, `--crew`, `--gun`, `--bot`, `--boss`, `--hz`, `--time`) — those aren't repeated per
 row since a single invocation holds them constant across its batch. If you
 sweep more than one of them, carry the value into the CSV yourself (e.g. a
 second column from the sweep script) since the binary doesn't know it's
 being swept.
+
+## Survival (`--mode`)
+
+`--mode survival` plays survival runs instead of heists (`--mode heist`, the
+default): one deck, rounds of guards until the crew is wiped or `--time` runs
+out. Bots fight, roll a ready lucky box once their haul covers it, and never
+look for a pad. The CSV columns stay the same; the heist-only ones (`deck`
+stays 1, bars, breaches, keepers) read 0, and `payout` is always 0. The
+human-readable line ends with the rounds survived and the MK II guns the crew
+carried at the end. For example:
+
+```sh
+./target/release/dozd headless --mode survival --seed 1 --runs 5 --crew 3 --time 900
+```
 
 ## Boss balance (`--boss`)
 

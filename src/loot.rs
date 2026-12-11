@@ -9,6 +9,8 @@ use crate::player::{Controls, PirateStatus, Player};
 use crate::hud::{self, HudSlot};
 use crate::kiosk::{self, ANTIMATTER_COLOR, AntimatterTank, Blockade, BlockadeKind, TankState, VendPick, VendingMachine};
 use crate::perks::PerkKind;
+use crate::guns::Arsenal;
+use crate::survival::{LUCKY_COLOR, LUCKY_PRICE, LuckyBox, LuckyPrize};
 use crate::vault::{VAULT_REACH, Vault};
 use crate::{GameState, Level};
 
@@ -194,6 +196,7 @@ enum Fixture {
     Vending(VendingMachine),
     Tank(AntimatterTank),
     Blockade(Blockade),
+    Lucky(LuckyBox),
 }
 
 /// What E uses for a pirate standing somewhere.
@@ -205,13 +208,14 @@ enum InReach {
 /// Loose loot in reach comes first, then the fixture the host would pick
 /// (`kiosk::nearest_fixture`). A spent container has nothing left to offer,
 /// so it never stands in front of anything else; a blocker of either kind,
-/// running or not, always takes the press.
+/// running or not, and a lucky box, rolling or not, always take the press.
 fn in_reach(
     pos: Vec2,
     loot: &Query<(Entity, &LootKind, &Transform)>,
     machines: &Query<(&VendingMachine, &Transform)>,
     tanks: &Query<(&AntimatterTank, &Transform)>,
     blockades: &Query<(&Blockade, &Transform)>,
+    lucky: &Query<(&LuckyBox, &Transform)>,
 ) -> Option<InReach> {
     if let Some((_, kind, _)) = nearest_loot(pos, loot.iter()) {
         return Some(InReach::Loot(kind));
@@ -222,12 +226,15 @@ fn in_reach(
         .filter(|(a, _)| a.state != TankState::Spent)
         .map(|(a, t)| (Fixture::Tank(*a), t.translation.truncate()));
     let blockades = blockades.iter().map(|(b, t)| (Fixture::Blockade(*b), t.translation.truncate()));
-    kiosk::nearest_fixture(pos, machines.chain(tanks).chain(blockades)).map(InReach::Fixture)
+    let lucky = lucky.iter().map(|(l, t)| (Fixture::Lucky(*l), t.translation.truncate()));
+    kiosk::nearest_fixture(pos, machines.chain(tanks).chain(blockades).chain(lucky)).map(InReach::Fixture)
 }
 
 /// What E does at `fixture` with `credits` in the haul and `pick` picked on
-/// a vending machine's menu, and in what colour.
-fn fixture_prompt(fixture: Fixture, credits: u32, pick: PerkKind) -> (String, Color) {
+/// a vending machine's menu, and in what colour, for the pirate `you` (their
+/// `Player::owner`, and the slot of the gun in their hand).
+fn fixture_prompt(fixture: Fixture, credits: u32, pick: PerkKind, you: (u64, usize)) -> (String, Color) {
+    let (owner, slot) = you;
     match fixture {
         Fixture::Vending(m) if !m.ready() => (format!("Restocking  -  {}s", m.restock), hud::DIM),
         Fixture::Vending(m) if credits < m.price(pick) => {
@@ -258,6 +265,24 @@ fn fixture_prompt(fixture: Fixture, credits: u32, pick: PerkKind) -> (String, Co
             };
             (format!("{what}  ({} cr)", b.price), b.color())
         }
+        Fixture::Lucky(l) if l.rolling => ("Rolling...".into(), LUCKY_COLOR),
+        Fixture::Lucky(l) if let Some(prize) = l.waiting_for(owner) => {
+            let line = match prize {
+                LuckyPrize::Gun(_) => format!("Take {} into slot {}  ({}s)", prize.name(), slot + 1, l.offer),
+                LuckyPrize::Perk(_) => format!("Put {} on slot {}  ({}s)", prize.name(), slot + 1, l.offer),
+            };
+            (line, prize.color())
+        }
+        Fixture::Lucky(l) if l.offer > 0 => match l.prize {
+            Some(prize) => (format!("{}  -  not yours  ({}s)", prize.name(), l.offer), prize.color().mix(&hud::DIM, 0.3)),
+            None => (format!("Lucky box  -  ready in {}s", l.cooldown), hud::DIM),
+        },
+        Fixture::Lucky(l) if !l.ready() => match l.prize {
+            Some(prize) => (format!("{}  -  ready in {}s", prize.name(), l.cooldown), prize.color().mix(&hud::DIM, 0.3)),
+            None => (format!("Lucky box  -  ready in {}s", l.cooldown), hud::DIM),
+        },
+        Fixture::Lucky(_) if credits < LUCKY_PRICE => (format!("Lucky box  -  need {LUCKY_PRICE} cr"), SHORT_COLOR),
+        Fixture::Lucky(_) => (format!("Roll the lucky box  ({LUCKY_PRICE} cr)"), LUCKY_COLOR),
     }
 }
 
@@ -378,19 +403,21 @@ fn spawn_hud(mut commands: Commands, assets: Res<AssetServer>, slots: Query<(Ent
 
 #[allow(clippy::too_many_arguments)]
 fn update_hud(
-    player: Option<Single<(&Player, &Transform, Option<&VendPick>), With<LocalPlayer>>>,
+    player: Option<Single<(&Player, &Transform, Option<&VendPick>, Option<&Arsenal>), With<LocalPlayer>>>,
     loot: Query<(Entity, &LootKind, &Transform)>,
     vaults: Query<(&Vault, &Transform)>,
     machines: Query<(&VendingMachine, &Transform)>,
     tanks: Query<(&AntimatterTank, &Transform)>,
     blockades: Query<(&Blockade, &Transform)>,
+    lucky: Query<(&LuckyBox, &Transform)>,
     mut haul_text: Single<&mut Text, (With<HaulText>, Without<ItemsText>, Without<PromptText>)>,
     mut items_text: Single<&mut Text, (With<ItemsText>, Without<PromptText>)>,
     mut panel: Single<&mut Node, With<PromptPanel>>,
     prompt: Single<(&mut Text, &mut TextColor), With<PromptText>>,
 ) {
     let Some(player) = player else { return };
-    let (player, transform, pick) = *player;
+    let (player, transform, pick, arsenal) = *player;
+    let you = (player.owner, arsenal.map_or(0, Arsenal::current));
     haul_text.set_if_neq(Text(hud::credits(player.credits)));
     let items = if player.items == 1 { "1 item".into() } else { format!("{} items", player.items) };
     items_text.set_if_neq(Text(items));
@@ -398,9 +425,9 @@ fn update_hud(
     // The vault takes a while anyway, so it comes after anything else in reach.
     let pos = transform.translation.truncate();
     let pick = pick.copied().unwrap_or_default().kind();
-    let shown = match in_reach(pos, &loot, &machines, &tanks, &blockades) {
+    let shown = match in_reach(pos, &loot, &machines, &tanks, &blockades, &lucky) {
         Some(InReach::Loot(kind)) => Some((format!("Take {}  ({} cr)", kind.name(), kind.value()), kind.color())),
-        Some(InReach::Fixture(fixture)) => Some(fixture_prompt(fixture, player.credits, pick)),
+        Some(InReach::Fixture(fixture)) => Some(fixture_prompt(fixture, player.credits, pick, you)),
         None => vaults
             .iter()
             .find(|(v, t)| v.bars > 0 && t.translation.truncate().distance(pos) <= VAULT_REACH)
@@ -431,6 +458,7 @@ fn update_shop(
     machines: Query<(&VendingMachine, &Transform)>,
     tanks: Query<(&AntimatterTank, &Transform)>,
     blockades: Query<(&Blockade, &Transform)>,
+    lucky: Query<(&LuckyBox, &Transform)>,
     panel: Single<(&mut Node, &mut BorderColor), (With<ShopPanel>, Without<ShopPart>)>,
     mut parts: Query<(
         &ShopPart,
@@ -448,7 +476,7 @@ fn update_shop(
         if health.is_dead() || player.status != PirateStatus::Active {
             return None;
         }
-        match in_reach(transform.translation.truncate(), &loot, &machines, &tanks, &blockades) {
+        match in_reach(transform.translation.truncate(), &loot, &machines, &tanks, &blockades, &lucky) {
             Some(InReach::Fixture(Fixture::Vending(m))) if m.ready() => Some((m, player.credits, pick.copied().unwrap_or_default().kind())),
             _ => None,
         }
@@ -505,18 +533,21 @@ fn update_shop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The local pirate in these prompts: who they are, and the slot in hand.
+    const YOU: (u64, usize) = (7, 1);
     use crate::kiosk::ACID_COLOR;
 
     #[test]
     fn a_blockade_prompt_says_what_e_does() {
         let pick = PerkKind::ALL[0];
         let down = Blockade::new(false, 0);
-        assert_eq!(fixture_prompt(Fixture::Blockade(down), 300, pick).0, "Raise blockade  (300 cr)");
-        let (short, tint) = fixture_prompt(Fixture::Blockade(down), 299, pick);
+        assert_eq!(fixture_prompt(Fixture::Blockade(down), 300, pick, YOU).0, "Raise blockade  (300 cr)");
+        let (short, tint) = fixture_prompt(Fixture::Blockade(down), 299, pick, YOU);
         assert_eq!((short.as_str(), tint), ("Blockade  -  need 300 cr", SHORT_COLOR));
         // Raised, E does nothing, however much the haul holds.
         let up = Blockade { up: 7, ..down };
-        assert_eq!(fixture_prompt(Fixture::Blockade(up), 5000, pick).0, "Blockade up  -  7s");
+        assert_eq!(fixture_prompt(Fixture::Blockade(up), 5000, pick, YOU).0, "Blockade up  -  7s");
     }
 
     #[test]
@@ -524,16 +555,48 @@ mod tests {
         let pick = PerkKind::ALL[0];
         let stopped = Blockade::of(BlockadeKind::Acid, true, 0);
         assert_eq!(
-            fixture_prompt(Fixture::Blockade(stopped), 450, pick),
+            fixture_prompt(Fixture::Blockade(stopped), 450, pick, YOU),
             ("Start acid spray  (450 cr)".to_string(), ACID_COLOR)
         );
-        let (short, tint) = fixture_prompt(Fixture::Blockade(stopped), 449, pick);
+        let (short, tint) = fixture_prompt(Fixture::Blockade(stopped), 449, pick, YOU);
         assert_eq!((short.as_str(), tint), ("Acid spray  -  need 450 cr", SHORT_COLOR));
         // Running, E does nothing, however much the haul holds.
         let running = Blockade { up: 3, ..stopped };
-        assert_eq!(fixture_prompt(Fixture::Blockade(running), 5000, pick).0, "Acid spraying  -  3s");
+        assert_eq!(fixture_prompt(Fixture::Blockade(running), 5000, pick, YOU).0, "Acid spraying  -  3s");
         // Priced by deck like everything else.
         let deeper = Blockade::of(BlockadeKind::Acid, false, 2);
-        assert_eq!(fixture_prompt(Fixture::Blockade(deeper), 0, pick).0, "Acid spray  -  need 900 cr");
+        assert_eq!(fixture_prompt(Fixture::Blockade(deeper), 0, pick, YOU).0, "Acid spray  -  need 900 cr");
+    }
+
+    #[test]
+    fn a_lucky_box_prompt_says_what_e_does() {
+        let pick = PerkKind::ALL[0];
+        let ready = LuckyBox::default();
+        assert_eq!(
+            fixture_prompt(Fixture::Lucky(ready), LUCKY_PRICE, pick, YOU),
+            ("Roll the lucky box  (750 cr)".to_string(), LUCKY_COLOR)
+        );
+        let (short, tint) = fixture_prompt(Fixture::Lucky(ready), LUCKY_PRICE - 1, pick, YOU);
+        assert_eq!((short.as_str(), tint), ("Lucky box  -  need 750 cr", SHORT_COLOR));
+        // Rolling or cooling down, E does nothing, however much the haul holds.
+        let rolling = LuckyBox { rolling: true, ..ready };
+        assert_eq!(fixture_prompt(Fixture::Lucky(rolling), 5000, pick, YOU).0, "Rolling...");
+        let prize = crate::survival::LuckyPrize::Perk(PerkKind::ShockField);
+        let cooling = LuckyBox { cooldown: 6, prize: Some(prize), ..ready };
+        assert_eq!(fixture_prompt(Fixture::Lucky(cooling), 5000, pick, YOU).0, "SHOCK FIELD FOR THE RUN  -  ready in 6s");
+        let lost = LuckyBox { prize: None, ..cooling };
+        assert_eq!(fixture_prompt(Fixture::Lucky(lost), 5000, pick, YOU).0, "Lucky box  -  ready in 6s");
+        // A gun waits for whoever paid to take it into the slot in their hand.
+        let gun = crate::survival::LuckyPrize::Gun(crate::guns::GunKind::PulseRifle);
+        let waiting = LuckyBox { cooldown: 7, prize: Some(gun), offer: 5, taker: Some(YOU.0), ..ready };
+        assert_eq!(
+            fixture_prompt(Fixture::Lucky(waiting), 0, pick, YOU),
+            ("Take PULSE RIFLE MK II into slot 2  (5s)".to_string(), gun.color())
+        );
+        let endless = crate::survival::LuckyPrize::Perk(PerkKind::Overdrive);
+        let overdrive = LuckyBox { prize: Some(endless), ..waiting };
+        assert_eq!(fixture_prompt(Fixture::Lucky(overdrive), 0, pick, YOU).0, "Put OVERDRIVE FOR THE RUN on slot 2  (5s)");
+        let theirs = LuckyBox { taker: Some(YOU.0 + 1), ..waiting };
+        assert_eq!(fixture_prompt(Fixture::Lucky(theirs), 5000, pick, YOU).0, "PULSE RIFLE MK II  -  not yours  (5s)");
     }
 }
