@@ -13,7 +13,7 @@ use crate::net::authority;
 use crate::ordnance::{ChargeKind, lob};
 use crate::perks::{PerkKind, Perks};
 use crate::player::{PirateStatus, Player};
-use crate::room::{FlowField, RoomGrid, Walker};
+use crate::room::{CrewPaths, FlowField, RoomGrid, Walker};
 use crate::{GameState, Level, Rng};
 
 /// How far a gunshot carries.
@@ -607,6 +607,7 @@ fn think(
     time: Res<Time>,
     grid: Res<RoomGrid>,
     field: Res<FlowField>,
+    crew_paths: Res<CrewPaths>,
     mut alarm: ResMut<Alarm>,
     mut noise: ResMut<Noise>,
     mut rng: ResMut<Rng>,
@@ -754,6 +755,9 @@ fn think(
         let jammed = enemy.jammed;
 
         let hacked = enemy.hacked;
+        // Paths back to the crew: the station's go round raised blockades, a
+        // hacked guard's, like the crew's, straight through them.
+        let paths = if hacked { &crew_paths.0 } else { &*field };
         // A hacked guard sticks with the pirate nearest it: it only fights
         // what comes within `GUARD_REACH` of them, and never strays past `LEASH`.
         let leader = pirates.iter().copied().min_by(|a, b| a.distance(pos).total_cmp(&b.distance(pos)));
@@ -802,7 +806,7 @@ fn think(
                 // A hacked enemy with nothing near to fight tags along with the crew.
                 Some(leader) if leader.distance(pos) > FOLLOW => {
                     let dir = (leader - pos).normalize_or_zero();
-                    let chase = if grid.line_of_sight(pos, leader) { dir } else { field.step(&grid, pos).unwrap_or(Vec2::ZERO) };
+                    let chase = if grid.line_of_sight(pos, leader) { dir } else { paths.step(&grid, pos).unwrap_or(Vec2::ZERO) };
                     chase * stats.speed
                 }
                 // Nobody left to hunt.
@@ -821,7 +825,7 @@ fn think(
         // itself is as close as it gets pressed up against the blockade.
         let barred = !hacked && !grid.barred_at(target) && !grid.unbarred_walk(pos, target, Vec2::splat(stats.half));
         let straight = los && !barred;
-        let chase = if straight { dir } else { field.step(&grid, pos).unwrap_or(Vec2::ZERO) };
+        let chase = if straight { dir } else { paths.step(&grid, pos).unwrap_or(Vec2::ZERO) };
 
         match (enemy.kind, enemy.state) {
             (_, AiState::Idle) => {

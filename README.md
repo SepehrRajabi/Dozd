@@ -273,13 +273,16 @@ them:
   it; if you carry that gun already, that one is boosted and refilled instead.
   Leave it and it's gone. Only whoever paid can take it. A MK II gun hits 50% harder, holds half as many rounds again,
   reloads a quarter faster and carries twice the spare rounds.
-- **A perk for the rest of the run:** it never runs out and survives going
-  down. Overdrive is for one gun: it waits over the box like a gun, and the
-  slot you're holding when you press E never uses ammo again (the rest use
-  ammo as ever). Shock Field keeps going; Nano Patch slowly mends your
-  hull; Recharge makes your ability cool down twice as fast; Resupply tops up
-  your spare rounds every few seconds. Cloak is never a prize: the first shot
-  gives it away, so it can't last.
+- **A perk that lasts:** it never runs out and survives going down.
+  Overdrive is for one gun, for the rest of the run: it waits over the box
+  like a gun, and the slot you're holding when you press E never uses ammo
+  again (the rest use ammo as ever). Shock Field keeps going for the rest of
+  the run. The perks that are usually over at once last until the round is
+  beaten (or, taken between rounds, the next one): Nano Patch slowly mends
+  your hull; Recharge makes your ability cool down twice as fast; Resupply
+  tops up your spare rounds every few seconds. The perk list shows RUN or
+  ROUND beside each. Cloak is never a prize: the first shot gives it away, so
+  it can't last.
 
 The prize shows over the box until it's ready again, about 8 s later, with
 exactly what it changes under its name: each stat as it was, then the change

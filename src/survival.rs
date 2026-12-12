@@ -249,7 +249,7 @@ impl LuckyPrize {
             }
             Self::Perk(kind) => match kind.duration() {
                 Some(secs) => vec![("LASTS", format!("{secs:.0}s"), "the whole run".into())],
-                None => vec![("EFFECT", "once".into(), kind.lasting_effect().into())],
+                None => vec![("EFFECT", "once".into(), format!("{} this round", kind.lasting_effect()))],
             },
         }
     }
@@ -403,7 +403,7 @@ fn run_rounds(
     mut rounds: ResMut<Rounds>,
     mut alarm: ResMut<Alarm>,
     mut banner: ResMut<Banner>,
-    mut players: Query<(&mut Player, &mut Health, &mut Transform, &mut Arsenal, &mut Dash, Option<&mut Survivor>)>,
+    mut players: Query<(&mut Player, &mut Health, &mut Transform, &mut Arsenal, &mut Dash, Option<&mut Survivor>, Option<&mut Perks>)>,
     guards: Query<(&Enemy, &Health), Without<Player>>,
 ) {
     alarm.hold_lockdown();
@@ -462,7 +462,11 @@ fn run_rounds(
     rounds.break_left = BREAK;
     let mut paid = false;
     let mut living: Vec<Vec2> = players.iter().filter(|(p, h, ..)| up(p, h)).map(|(_, _, t, ..)| t.translation.truncate()).collect();
-    for (mut player, mut health, mut transform, mut arsenal, mut dash, survivor) in &mut players {
+    for (mut player, mut health, mut transform, mut arsenal, mut dash, survivor, perks) in &mut players {
+        // Lucky perks that last the round are done with, fallen or not.
+        if let Some(mut perks) = perks.filter(|p| p.any_for_the_round()) {
+            perks.end_round();
+        }
         let Some(mut survivor) = survivor else { continue };
         if player.status != PirateStatus::Active {
             continue;
@@ -1098,6 +1102,32 @@ mod tests {
         assert_eq!((arsenal.current(), arsenal.carried().count()), (slot, count), "in place of the gun in hand");
         let state = run.lucky(lucky);
         assert!(state.offer == 0 && state.prize.is_none() && !state.ready(), "gone, and the box still rests");
+    }
+
+    /// A lucky perk that's usually over at once lasts only the round it was
+    /// taken in; a timed one, the run.
+    #[test]
+    fn lucky_one_off_perks_end_with_the_round() {
+        let mut run = Run::new(1);
+        let pirate = run.pirates()[0];
+        // A round on, with guards still to come.
+        let mut rounds = run.rounds();
+        rounds.fighting = true;
+        rounds.to_spawn = 1;
+        rounds.spawn_timer = 10_000.0;
+        for kind in [PerkKind::NanoPatch, PerkKind::ShockField] {
+            let world = run.app.world_mut();
+            let mut query = world.query::<(&mut Perks, &mut Health, &mut Dash, &mut Arsenal, &mut Ability)>();
+            let (mut perks, mut health, mut dash, mut arsenal, mut ability) = query.get_mut(world, pirate).unwrap();
+            grant_prize(LuckyPrize::Perk(kind), &mut perks, &mut health, &mut dash, &mut arsenal, &mut ability);
+        }
+        run.run(5.0);
+        assert!(run.has_prize(pirate, LuckyPrize::Perk(PerkKind::NanoPatch)), "through the round");
+        run.clear_round();
+        assert_eq!(run.status().survived, 1);
+        let perks = run.app.world().get::<Perks>(pirate).unwrap();
+        assert!(!perks.has(PerkKind::NanoPatch), "over with the round");
+        assert!(perks.lasting(PerkKind::ShockField), "the timed one lasts the run");
     }
 
     /// A lucky box's Overdrive waits like a gun, and taken, gives only the

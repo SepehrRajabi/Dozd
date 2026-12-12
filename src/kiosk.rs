@@ -1534,6 +1534,38 @@ mod tests {
         assert!((deck.pos(guard) - spot.centre).dot(across) > TILE, "followed the pirate through");
     }
 
+    /// Out of sight of the pirate it follows, a hacked guard finds its way
+    /// by the crew's paths, through a raised blockade that seals the
+    /// station's.
+    #[test]
+    fn a_hacked_guard_finds_its_way_through_a_raised_blockade_out_of_sight() {
+        let mut deck = Deck::new(1);
+        deck.ward();
+        let (blockade, spot, across) = deck.doorway(true);
+        let pirate = deck.pirates()[0];
+        let start = spot.centre - across * 2.0 * TILE;
+        deck.put(pirate, spot.centre + across * 5.0 * TILE);
+        let guard = deck.hunter(EnemyKind::Stalker, start);
+        deck.app.world_mut().get_mut::<Enemy>(guard).unwrap().hack();
+        deck.press_raise(blockade);
+        assert!(deck.blockade_state(blockade).raised());
+        // Somewhere past the doorway that the guard can't see from its side.
+        let grid = deck.app.world().resource::<RoomGrid>();
+        let hidden = (0..crate::deckgen::ROWS)
+            .flat_map(|row| (0..crate::deckgen::COLS).map(move |col| grid.tile_center(col, row)))
+            .filter(|&at| {
+                (at - spot.centre).dot(across) > 2.0 * TILE
+                    && at.distance(spot.centre) < 10.0 * TILE
+                    && !grid.collides(at, Vec2::splat(6.0))
+                    && !grid.line_of_sight(start, at)
+            })
+            .find(|&at| FlowField::toward(grid, vec![grid.tile_of(at).unwrap()]).step(grid, start).is_some())
+            .expect("a spot out of sight past the doorway");
+        deck.put(pirate, hidden);
+        deck.run(4.0);
+        assert!((deck.pos(guard) - spot.centre).dot(across) > TILE, "found its way through: {}", deck.pos(guard));
+    }
+
     #[test]
     fn a_guard_in_the_doorway_is_shoved_out_to_its_side() {
         for side in [-1.0, 1.0] {

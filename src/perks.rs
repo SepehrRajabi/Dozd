@@ -195,6 +195,10 @@ pub struct ActivePerk {
     /// From a survival lucky box: lasts the rest of the run, falling and all.
     #[serde(default)]
     pub lasting: bool,
+    /// A lasting one that ends with the round it was had in (see
+    /// `grant_lasting`), rather than the run.
+    #[serde(default)]
+    pub round: bool,
 }
 
 /// A pirate's running perks. Picking up one they already have restarts it.
@@ -223,14 +227,25 @@ impl Perks {
         }
         let total = kind.duration().unwrap_or(INSTANT_SHOW);
         self.end(kind);
-        self.0.push(ActivePerk { kind, left: total, total, lasting: false });
+        self.0.push(ActivePerk { kind, left: total, total, lasting: false, round: false });
     }
 
-    /// Makes `kind` last the rest of the run, running already or not.
-    fn start_lasting(&mut self, kind: PerkKind) {
+    /// Makes `kind` last the rest of the run, or with `round` the rest of the
+    /// round, running already or not.
+    fn start_lasting(&mut self, kind: PerkKind, round: bool) {
         let total = kind.duration().unwrap_or(INSTANT_SHOW);
         self.end(kind);
-        self.0.push(ActivePerk { kind, left: total, total, lasting: true });
+        self.0.push(ActivePerk { kind, left: total, total, lasting: true, round });
+    }
+
+    /// Whether any of them ends with the round.
+    pub fn any_for_the_round(&self) -> bool {
+        self.0.iter().any(|p| p.round)
+    }
+
+    /// Ends the ones that last only the round, now it's over.
+    pub fn end_round(&mut self) {
+        self.0.retain(|p| !p.round);
     }
 
     pub fn end(&mut self, kind: PerkKind) {
@@ -343,15 +358,16 @@ pub fn grant(kind: PerkKind, perks: &mut Perks, health: &mut Health, dash: &mut 
 
 /// Gives a pirate `kind` for the rest of the run (a survival lucky box's
 /// prize): its instant effect once, as `grant` would, and then whatever it
-/// keeps doing (see `lasting_perks`). One already running as a timed perk
-/// is made lasting.
+/// keeps doing (see `lasting_perks`). One that's usually over at once (no
+/// `duration`) keeps doing it only until the round is beaten (see
+/// `Perks::end_round`). One already running as a timed perk is made lasting.
 pub fn grant_lasting(kind: PerkKind, perks: &mut Perks, health: &mut Health, dash: &mut Dash, arsenal: &mut Arsenal, ability: &mut Ability) {
     // A Cloak can't last (see `PerkKind::LASTING`): it runs its usual time.
     if !PerkKind::LASTING.contains(&kind) {
         grant(kind, perks, health, dash, arsenal, ability);
         return;
     }
-    perks.start_lasting(kind);
+    perks.start_lasting(kind, kind.duration().is_none());
     apply(kind, health, dash, arsenal, ability);
 }
 
@@ -564,7 +580,7 @@ fn update_perk_hud(
     for (tag, mut text, mut color) in &mut times {
         let Some(perk) = active(tag.0) else { continue };
         let (label, tint) = if perk.lasting {
-            ("RUN".into(), tag.0.color())
+            (if perk.round { "ROUND" } else { "RUN" }.into(), tag.0.color())
         } else if tag.0.duration().is_some() {
             let tint = if perk.left < 2.0 && blink { Color::srgb(1.0, 0.4, 0.35) } else { Color::WHITE };
             (format!("{:.1}s", perk.left.max(0.0)), tint)
@@ -679,7 +695,7 @@ mod tests {
     fn timed_and_lasting_meet() {
         let mut perks = Perks::default();
         perks.start(PerkKind::Overdrive);
-        perks.start_lasting(PerkKind::Overdrive);
+        perks.start_lasting(PerkKind::Overdrive, false);
         assert_eq!(perks.0.len(), 1);
         assert!(perks.lasting(PerkKind::Overdrive));
         perks.start(PerkKind::Overdrive);
@@ -694,6 +710,22 @@ mod tests {
         assert!(!PerkKind::LASTING.contains(&PerkKind::Cloak));
         let perks = lasting(&[PerkKind::Cloak]);
         assert!(perks.has(PerkKind::Cloak) && !perks.lasting(PerkKind::Cloak));
+    }
+
+    /// The perks that are usually over at once last only the round from a
+    /// lucky box; the timed ones, the run.
+    #[test]
+    fn one_off_perks_last_the_round_and_timed_ones_the_run() {
+        let mut perks = lasting(&PerkKind::LASTING);
+        for perk in &perks.0 {
+            assert!(perk.lasting);
+            assert_eq!(perk.round, perk.kind.duration().is_none(), "{:?}", perk.kind);
+        }
+        assert!(perks.any_for_the_round());
+        perks.end_round();
+        let left: Vec<PerkKind> = perks.0.iter().map(|p| p.kind).collect();
+        assert_eq!(left, [PerkKind::Overdrive, PerkKind::ShockField]);
+        assert!(!perks.any_for_the_round());
     }
 
     #[test]

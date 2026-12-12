@@ -43,6 +43,7 @@ pub struct RoomPlugin;
 impl Plugin for RoomPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FlowField>()
+            .init_resource::<CrewPaths>()
             .init_resource::<Heist>()
             .init_resource::<BuiltDeck>()
             .add_systems(
@@ -53,7 +54,7 @@ impl Plugin for RoomPlugin {
                 Update,
                 (
                     sync_deck.run_if(in_state(GameState::Playing).or_else(in_state(GameState::Over))),
-                    update_flow_field
+                    (update_flow_field, update_crew_paths)
                         .run_if(in_state(GameState::Playing))
                         .run_if(authority),
                 )
@@ -442,6 +443,40 @@ impl FlowField {
     }
 }
 
+/// The crew's own paths to the nearest pirate who's up, through raised
+/// blockades: how hacked guards, who walk through them, find their way back
+/// to the crew when it's out of sight.
+#[derive(Resource)]
+pub struct CrewPaths(pub FlowField);
+
+impl Default for CrewPaths {
+    fn default() -> Self {
+        Self(FlowField { walker: Walker::Crew, ..default() })
+    }
+}
+
+/// The tiles of the pirates who are up, in order: what paths to the crew lead to.
+fn crew_tiles(grid: &RoomGrid, players: &Query<(&Transform, &Health, &Player)>) -> Vec<(usize, usize)> {
+    let mut targets: Vec<(usize, usize)> = players
+        .iter()
+        .filter(|(_, health, player)| !health.is_dead() && player.status == PirateStatus::Active)
+        .filter_map(|(t, ..)| grid.tile_of(t.translation.truncate()))
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    targets
+}
+
+/// Keeps the crew's paths to itself up to date: when the crew moves to other
+/// tiles or the gate opens or shuts. Blockades don't come into it.
+fn update_crew_paths(grid: Res<RoomGrid>, mut paths: ResMut<CrewPaths>, players: Query<(&Transform, &Health, &Player)>) {
+    let targets = crew_tiles(&grid, &players);
+    let field = &mut paths.0;
+    if field.targets != targets || field.gate_open != grid.gate_open {
+        field.rebuild(&grid, targets);
+    }
+}
+
 /// Keeps the station's guards' paths to the crew up to date: when the crew
 /// moves to other tiles, the gate opens or shuts, or a blockade goes up or
 /// drops.
@@ -450,13 +485,7 @@ fn update_flow_field(
     mut field: ResMut<FlowField>,
     players: Query<(&Transform, &Health, &Player)>,
 ) {
-    let mut targets: Vec<(usize, usize)> = players
-        .iter()
-        .filter(|(_, health, player)| !health.is_dead() && player.status == PirateStatus::Active)
-        .filter_map(|(t, ..)| grid.tile_of(t.translation.truncate()))
-        .collect();
-    targets.sort_unstable();
-    targets.dedup();
+    let targets = crew_tiles(&grid, &players);
     let stale = field.walker != Walker::Guard || field.gate_open != grid.gate_open || field.bars != grid.bars;
     if field.targets != targets || stale {
         field.walker = Walker::Guard;
@@ -496,6 +525,7 @@ fn sync_deck(
     status: Option<Single<&MissionStatus>>,
     mut built: ResMut<BuiltDeck>,
     mut field: ResMut<FlowField>,
+    mut crew_paths: ResMut<CrewPaths>,
     mut noise: ResMut<Noise>,
     stale: Query<Entity, (With<Level>, Without<Player>, Without<Remote>, Without<Challenge>)>,
     mut crew: Query<(&Player, &Health, &mut Transform)>,
@@ -521,6 +551,7 @@ fn sync_deck(
         commands.entity(entity).try_despawn();
     }
     *field = FlowField::default();
+    *crew_paths = CrewPaths::default();
     noise.0.clear();
 
     let grid = build_grid(deckgen::generate(target.0, target.1, DECKS));
