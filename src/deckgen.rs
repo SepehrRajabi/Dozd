@@ -12,8 +12,8 @@ use std::collections::VecDeque;
 
 use crate::kiosk::BlockadeKind;
 
-pub const COLS: usize = 64;
-pub const ROWS: usize = 44;
+pub const COLS: usize = 80;
+pub const ROWS: usize = 54;
 /// Guards never start closer than this many tiles to the crew's arrival point.
 const GUARD_CLEARANCE: usize = 12;
 
@@ -40,6 +40,89 @@ pub struct Layout {
     /// `doorways`). The tiles stay as they are; a barrier only bars them while
     /// it's raised, and an acid sprayer never does.
     pub blockades: Vec<(BlockadeKind, [(usize, usize); 2])>,
+    /// The set pieces standing in rooms: cargo, machinery and the like, each
+    /// over a block of 'K' tiles (see `Structure`).
+    pub structures: Vec<Structure>,
+}
+
+/// A set piece in a room, bigger than a tile and drawn as one picture over
+/// its footprint, which is solid ('K' tiles) like a wall.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Structure {
+    pub kind: StructureKind,
+    /// Top-left tile of its footprint.
+    pub at: (usize, usize),
+}
+
+impl Structure {
+    /// The footprint's tiles, row by row.
+    pub fn tiles(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
+        let ((x, y), (w, h)) = (self.at, self.kind.size());
+        (y..y + h).flat_map(move |row| (x..x + w).map(move |col| (col, row)))
+    }
+}
+
+/// The set pieces rooms are fitted out with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StructureKind {
+    /// A cargo container lying the long way across.
+    Container,
+    /// A cargo container standing the long way down.
+    ContainerUpright,
+    /// Crates stacked and strapped.
+    Crates,
+    /// A pair of fuel or coolant tanks.
+    Tanks,
+    /// A reactor core in its housing.
+    Reactor,
+    /// A bank of server racks.
+    Servers,
+    /// A control desk of screens.
+    Console,
+    /// A pump or engine block with its pipes.
+    Machinery,
+}
+
+impl StructureKind {
+    #[cfg(test)]
+    pub const ALL: [StructureKind; 8] = [
+        Self::Container,
+        Self::ContainerUpright,
+        Self::Crates,
+        Self::Tanks,
+        Self::Reactor,
+        Self::Servers,
+        Self::Console,
+        Self::Machinery,
+    ];
+
+    /// Its footprint in tiles, across then down.
+    pub fn size(self) -> (usize, usize) {
+        match self {
+            Self::Container => (4, 2),
+            Self::ContainerUpright => (2, 4),
+            Self::Crates => (2, 2),
+            Self::Tanks => (2, 3),
+            Self::Reactor => (3, 3),
+            Self::Servers => (4, 2),
+            Self::Console => (3, 2),
+            Self::Machinery => (3, 2),
+        }
+    }
+
+    /// Its picture's name (`sprites/tiles/deck_N/structure_<name>.png`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Container => "container",
+            Self::ContainerUpright => "container_upright",
+            Self::Crates => "crates",
+            Self::Tanks => "tanks",
+            Self::Reactor => "reactor",
+            Self::Servers => "servers",
+            Self::Console => "console",
+            Self::Machinery => "machinery",
+        }
+    }
 }
 
 /// xorshift; `Rng` in main uses floats, which we avoid here.
@@ -201,7 +284,7 @@ fn try_generate(seed: u32, deck: u8, decks: u8, attempt: u32) -> Option<Draft> {
     let mut tiles = vec![vec!['#'; COLS]; ROWS];
 
     // The vault room goes in first, so it always gets its space.
-    let rooms = place_rooms(&mut rng, 7 + deck as usize, Some(VAULT_ROOM));
+    let rooms = place_rooms(&mut rng, 9 + deck as usize, Some(VAULT_ROOM));
     let mut shapes = vec![Shape::Plain];
     for room in &rooms[1..] {
         fill(&mut tiles, room.x, room.y, room.w, room.h, '.');
@@ -238,9 +321,10 @@ fn try_generate(seed: u32, deck: u8, decks: u8, attempt: u32) -> Option<Draft> {
     let pad = far[rng.range(0, far.len() / 2).min(far.len() - 1)];
     let special = |i: usize| i == start || i == goal || i == pad || Some(i) == lift;
 
+    let mut structures = Vec::new();
     for (i, room) in rooms.iter().enumerate() {
         if !special(i) {
-            decorate(&mut rng, &mut tiles, room, shapes[i]);
+            decorate(&mut rng, &mut tiles, room, shapes[i], &mut structures);
         }
     }
 
@@ -304,7 +388,7 @@ fn try_generate(seed: u32, deck: u8, decks: u8, attempt: u32) -> Option<Draft> {
 
     let Rect { x, y, w, h } = rooms[goal];
     let vault_room = (x, y, w, h);
-    let layout = Layout { tiles, spawn, vault, gate, vault_room, gate_outside, gate_inside, keeper, blockades: Vec::new() };
+    let layout = Layout { tiles, spawn, vault, gate, vault_room, gate_outside, gate_inside, keeper, blockades: Vec::new(), structures };
     Some(Draft { layout, attempt, rooms, start })
 }
 
@@ -460,11 +544,11 @@ fn place_rooms(rng: &mut Gen, want: usize, first: Option<(usize, usize)>) -> Vec
             Some(size) if rooms.is_empty() => size,
             _ => match rng.range(0, 9) {
                 // A long gallery, one way or the other.
-                0 => (rng.range(15, 19), rng.range(5, 6)),
-                1 => (rng.range(5, 6), rng.range(12, 15)),
+                0 => (rng.range(18, 23), rng.range(6, 7)),
+                1 => (rng.range(6, 7), rng.range(14, 18)),
                 // A great hall.
-                2 => (rng.range(14, 16), rng.range(11, 12)),
-                _ => (rng.range(7, 13), rng.range(6, 10)),
+                2 => (rng.range(16, 19), rng.range(12, 14)),
+                _ => (rng.range(9, 15), rng.range(7, 12)),
             },
         };
         let room = Rect {
@@ -507,7 +591,7 @@ fn connect(rng: &mut Gen, tiles: &mut [Vec<char>], rooms: &[Rect], keep_out: Rec
     for _ in 0..2 {
         let a = rng.range(0, rooms.len() - 1);
         let b = rng.range(0, rooms.len() - 1);
-        if a != b && gap(a, b) < 36 && !edges.contains(&(a, b)) && !edges.contains(&(b, a)) {
+        if a != b && gap(a, b) < 45 && !edges.contains(&(a, b)) && !edges.contains(&(b, a)) {
             edges.push((a, b));
         }
     }
@@ -581,57 +665,216 @@ fn cut_shape(rng: &mut Gen, tiles: &mut [Vec<char>], room: &Rect) -> Shape {
     }
 }
 
-/// Lays out a room's insides: grates, pillars, a bulkhead across it, rows of
-/// cargo or a hall of columns. Whatever goes in stands at least a tile clear
-/// of the walls and of everything else, so the floor never gets cut in two.
-/// Walls only go up in plain rooms, and only on bare floor.
-fn decorate(rng: &mut Gen, tiles: &mut [Vec<char>], room: &Rect, shape: Shape) {
+/// Lays out a room's insides: grates, a bulkhead across it, or set pieces (see
+/// `Structure`): a cargo bay, a store of crates and tanks, a machine room round
+/// a reactor, a server room or a tank farm. Set pieces stand two tiles clear of
+/// the walls and of each other, so the floor never gets cut in two. The
+/// bulkhead only goes up in plain rooms, and only on bare floor.
+fn decorate(rng: &mut Gen, tiles: &mut [Vec<char>], room: &Rect, shape: Shape, structures: &mut Vec<Structure>) {
     let plain = shape == Shape::Plain;
     let Rect { x, y, w, h } = *room;
-    match rng.range(0, 6) {
-        // Four pillars.
-        0 if plain && w >= 10 && h >= 9 => {
-            for (px, py) in [(x + 2, y + 2), (x + w - 4, y + 2), (x + 2, y + h - 4), (x + w - 4, y + h - 4)] {
-                fill(tiles, px, py, 2, 2, '#');
-            }
-        }
+    let before = structures.len();
+    let mut fit = Fit { tiles, room: *room, placed: structures };
+    let pieces = match rng.range(0, 7) {
+        0 => cargo_bay(rng, &mut fit),
+        1 => storage(rng, &mut fit),
+        2 => machine_room(rng, &mut fit),
+        3 => server_room(rng, &mut fit),
+        4 => tank_farm(rng, &mut fit),
         // A band of grating across the middle.
-        1 => {
+        5 => {
             let (_, cy) = room.center();
-            paint(tiles, x + 2, cy - 1, w.saturating_sub(4), 3, '.', ',');
+            paint(fit.tiles, x + 2, cy - 1, w.saturating_sub(4), 3, '.', ',');
+            false
         }
-        // Grating round the edge.
-        2 => {
-            paint(tiles, x, y, w, h, '.', ',');
-            paint(tiles, x + 1, y + 1, w - 2, h - 2, ',', '.');
+        // Grating round the edge, now and then round a few crates and tanks.
+        6 => {
+            paint(fit.tiles, x, y, w, h, '.', ',');
+            paint(fit.tiles, x + 1, y + 1, w - 2, h - 2, ',', '.');
+            rng.chance(40) && storage(rng, &mut fit)
         }
         // A bulkhead down the middle the long way, with a way round each end.
-        3 if plain && w >= 9 && h >= 8 => {
+        7 if plain && w >= 9 && h >= 8 => {
             if w >= h {
-                paint(tiles, x + w / 2, y + 2, 1, h - 4, '.', '#');
+                paint(fit.tiles, x + w / 2, y + 2, 1, h - 4, '.', '#');
             } else {
-                paint(tiles, x + 2, y + h / 2, w - 4, 1, '.', '#');
+                paint(fit.tiles, x + 2, y + h / 2, w - 4, 1, '.', '#');
             }
+            false
         }
-        // Cargo stacked in short rows, staggered, for cover.
-        4 if plain && w >= 9 && h >= 7 => {
-            for (i, row) in (y + 2..y + h - 2).step_by(3).enumerate() {
-                let stagger = if i % 2 == 0 { 0 } else { 2 };
-                for col in (x + 2 + stagger..x + w - 4).step_by(5) {
-                    paint(tiles, col, row, 3, 1, '.', '#');
-                }
-            }
-        }
-        // Columns in a grid down a great hall.
-        5 if plain && w >= 14 && h >= 11 => {
-            for py in (y + 2..y + h - 3).step_by(4) {
-                for px in (x + 3..x + w - 4).step_by(4) {
-                    paint(tiles, px, py, 2, 2, '.', '#');
-                }
-            }
-        }
-        _ => {}
+        _ => false,
+    };
+    // A layout with no room for its own set pieces makes do with crates and tanks.
+    if pieces && fit.placed.len() == before {
+        storage(rng, &mut fit);
     }
+}
+
+/// Stands set pieces in one room.
+struct Fit<'a> {
+    tiles: &'a mut [Vec<char>],
+    room: Rect,
+    placed: &'a mut Vec<Structure>,
+}
+
+impl Fit<'_> {
+    /// Stands a `kind` with its top-left tile at (`x`, `y`) if it fits: on bare
+    /// floor two tiles in from the room's walls, with two tiles of open floor
+    /// all round it, so nothing solid comes closer. False if it doesn't.
+    fn put(&mut self, kind: StructureKind, (x, y): (usize, usize)) -> bool {
+        let (w, h) = kind.size();
+        let room = self.room;
+        if x < room.x + 2 || y < room.y + 2 || x.saturating_add(w + 2) > room.x + room.w || y.saturating_add(h + 2) > room.y + room.h {
+            return false;
+        }
+        let on = |tx: usize, ty: usize| (x..x + w).contains(&tx) && (y..y + h).contains(&ty);
+        for (ty, row) in self.tiles.iter().enumerate().skip(y - 2).take(h + 4) {
+            for (tx, &ch) in row.iter().enumerate().skip(x - 2).take(w + 4) {
+                if if on(tx, ty) { ch != '.' } else { !is_open(ch) } {
+                    return false;
+                }
+            }
+        }
+        let structure = Structure { kind, at: (x, y) };
+        for (tx, ty) in structure.tiles() {
+            self.tiles[ty][tx] = 'K';
+        }
+        self.placed.push(structure);
+        true
+    }
+
+    /// Top-left tiles for `kind`s in a grid, `gap` tiles apart across and
+    /// down, centred in the room. With `stagger`, every other row is shifted
+    /// half a step along, with a slot more so it still spans the room (`put`
+    /// turns down the ones that don't fit).
+    fn grid(&self, kind: StructureKind, gap: (usize, usize), stagger: bool) -> Vec<(usize, usize)> {
+        let (w, h) = kind.size();
+        let room = self.room;
+        let (fw, fh) = (room.w.saturating_sub(4), room.h.saturating_sub(4));
+        let (sx, sy) = (w + gap.0, h + gap.1);
+        let (nx, ny) = ((fw + gap.0) / sx, (fh + gap.1) / sy);
+        if nx == 0 || ny == 0 {
+            return Vec::new();
+        }
+        let ox = room.x + 2 + (fw - (nx * sx - gap.0)) / 2;
+        let oy = room.y + 2 + (fh - (ny * sy - gap.1)) / 2;
+        let mut slots = Vec::new();
+        for row in 0..ny {
+            let shifted = stagger && row % 2 == 1;
+            for col in 0..nx + usize::from(shifted) {
+                let x = if shifted { (ox + sx / 2 + col * sx).wrapping_sub(sx) } else { ox + col * sx };
+                slots.push((x, oy + row * sy));
+            }
+        }
+        slots
+    }
+}
+
+/// Containers in rows, staggered when they lie across, standing when the room
+/// is taller than it's wide; now and then crates in a container's place, or a gap.
+fn cargo_bay(rng: &mut Gen, fit: &mut Fit) -> bool {
+    use StructureKind::*;
+    let across = fit.room.w >= fit.room.h;
+    let (kind, gap) = if across { (Container, (2, rng.range(2, 3))) } else { (ContainerUpright, (rng.range(2, 3), 2)) };
+    for (x, y) in fit.grid(kind, gap, across) {
+        match rng.range(0, 9) {
+            0 => {}
+            1 | 2 => {
+                let (cx, cy) = if across { (x + 1, y) } else { (x, y + 1) };
+                fit.put(Crates, (cx, cy));
+            }
+            _ => {
+                fit.put(kind, (x, y));
+            }
+        }
+    }
+    true
+}
+
+/// Crates and tanks dotted about wherever they fit, more in a bigger room.
+fn storage(rng: &mut Gen, fit: &mut Fit) -> bool {
+    use StructureKind::*;
+    let room = fit.room;
+    let want = 2 + room.w * room.h / 40;
+    let mut placed = 0;
+    for _ in 0..30 {
+        if placed == want {
+            break;
+        }
+        let kind = [Crates, Crates, Tanks][rng.range(0, 2)];
+        let (w, h) = kind.size();
+        if room.w < w + 4 || room.h < h + 4 {
+            continue;
+        }
+        let at = (rng.range(room.x + 2, room.x + room.w - w - 2), rng.range(room.y + 2, room.y + room.h - h - 2));
+        placed += usize::from(fit.put(kind, at));
+    }
+    true
+}
+
+/// A reactor in the middle with a console or machinery above and below it,
+/// tanks or machinery either side, and crates in the corners if there's room.
+/// A room too small for the reactor gets machinery and consoles in a grid.
+fn machine_room(rng: &mut Gen, fit: &mut Fit) -> bool {
+    use StructureKind::*;
+    let (cx, cy) = fit.room.center();
+    let (rx, ry) = (cx - 1, cy - 1);
+    if !fit.put(Reactor, (rx, ry)) {
+        for at in fit.grid(Machinery, (3, 3), false) {
+            fit.put(if rng.chance(50) { Console } else { Machinery }, at);
+        }
+        return true;
+    }
+    // Two tiles clear of the reactor's 3x3 on each side.
+    for (dy, below) in [(4, false), (5, true)] {
+        let y = if below { ry + dy } else { ry.wrapping_sub(dy) };
+        fit.put(if rng.chance(70) { Console } else { Machinery }, (rx, y));
+    }
+    for right in [false, true] {
+        let (kind, dx) = if rng.chance(60) { (Tanks, 4) } else { (Machinery, 5) };
+        let x = if right { rx + 5 } else { rx.wrapping_sub(dx) };
+        fit.put(kind, (x, ry));
+    }
+    let Rect { x, y, w, h } = fit.room;
+    for at in [(x + 2, y + 2), (x + w - 4, y + 2), (x + 2, y + h - 4), (x + w - 4, y + h - 4)] {
+        if rng.chance(50) {
+            fit.put(Crates, at);
+        }
+    }
+    true
+}
+
+/// Banks of server racks in rows with aisles between, and a console where one
+/// bank would be.
+fn server_room(rng: &mut Gen, fit: &mut Fit) -> bool {
+    use StructureKind::*;
+    let slots = fit.grid(Servers, (2, rng.range(2, 3)), false);
+    let desk = rng.range(0, slots.len().max(1) - 1);
+    for (i, (x, y)) in slots.into_iter().enumerate() {
+        if i == desk {
+            fit.put(Console, (x + rng.range(0, 1), y));
+        } else if rng.chance(90) {
+            fit.put(Servers, (x, y));
+        }
+    }
+    true
+}
+
+/// Pairs of tanks in a grid, with machinery standing in for the odd one.
+fn tank_farm(rng: &mut Gen, fit: &mut Fit) -> bool {
+    use StructureKind::*;
+    for at in fit.grid(Tanks, (3, 3), false) {
+        match rng.range(0, 7) {
+            0 => {}
+            1 => {
+                fit.put(Machinery, at);
+            }
+            _ => {
+                fit.put(Tanks, at);
+            }
+        }
+    }
+    true
 }
 
 /// Turns every `from` tile in the `w` x `h` block at (`x`, `y`) to `to`.
@@ -682,7 +925,7 @@ fn place(rng: &mut Gen, tiles: &mut [Vec<char>], room: &Rect, item: char, avoid:
 /// Whether a tile can be walked on. The vault gate counts as open here; in play
 /// `RoomGrid` only lets it be while the gate is.
 pub fn is_open(ch: char) -> bool {
-    !matches!(ch, '#' | 'D')
+    !matches!(ch, '#' | 'D' | 'K')
 }
 
 /// Four-way walking distance from `from` to every tile (`u32::MAX` if unreachable).
@@ -826,7 +1069,7 @@ mod tests {
         let mut shapes = Vec::new();
         for seed in 1..400 {
             let mut rng = Gen::new(seed, 0, 0);
-            for (w, h) in [(7, 6), (9, 8), (10, 9), (13, 10), (18, 5), (5, 14), (16, 12)] {
+            for (w, h) in [(9, 7), (10, 9), (12, 10), (15, 12), (18, 6), (23, 7), (6, 14), (7, 18), (16, 12), (19, 14)] {
                 let room = Rect { x: 3, y: 3, w, h };
                 let mut tiles = vec![vec!['#'; COLS]; ROWS];
                 fill(&mut tiles, room.x, room.y, w, h, '.');
@@ -839,7 +1082,10 @@ mod tests {
                         assert_eq!(tile, '.', "seed {seed} {w}x{h} {shape:?}: middle walled at ({x},{y})");
                     }
                 }
-                decorate(&mut rng, &mut tiles, &room, shape);
+                let mut structures = Vec::new();
+                decorate(&mut rng, &mut tiles, &room, shape, &mut structures);
+                let solid = tiles.iter().flatten().filter(|&&t| t == 'K').count();
+                assert_eq!(solid, structures.iter().map(|s| s.tiles().count()).sum::<usize>(), "seed {seed} {w}x{h}: footprints");
                 let dist = walk_distances(&tiles, (cx - 2, cy - 1));
                 for y in room.y..room.y + h {
                     for x in room.x..room.x + w {
@@ -854,6 +1100,97 @@ mod tests {
         for shape in [Shape::Plain, Shape::Notched, Shape::Cross] {
             assert!(shapes.contains(&shape), "{shape:?} never comes up");
         }
+    }
+
+    /// Every deck's set pieces, with the rooms that were decorated: all but
+    /// the vault, arrival, lift and pad rooms.
+    fn decorated(seed: u32, deck: u8, decks: u8) -> (Layout, Vec<Rect>) {
+        let Draft { layout, rooms, start, .. } = draft(seed, deck, decks);
+        let holds = |room: &Rect, c: char| (room.y..room.y + room.h).any(|y| (room.x..room.x + room.w).any(|x| layout.tiles[y][x] == c));
+        let rooms = (1..rooms.len()).filter(|&i| i != start && !holds(&rooms[i], '=') && !holds(&rooms[i], 'L')).map(|i| rooms[i]).collect();
+        (layout, rooms)
+    }
+
+    #[test]
+    fn structures_cover_exactly_the_k_tiles() {
+        for seed in 1..300 {
+            for deck in 0..3 {
+                let layout = generate(seed, deck, 3);
+                let mut footprint = vec![vec![false; COLS]; ROWS];
+                for s in &layout.structures {
+                    for (x, y) in s.tiles() {
+                        assert!(!footprint[y][x], "seed {seed} deck {deck}: {s:?} overlaps another at ({x},{y})");
+                        footprint[y][x] = true;
+                    }
+                }
+                for (y, row) in layout.tiles.iter().enumerate() {
+                    for (x, &ch) in row.iter().enumerate() {
+                        assert_eq!(ch == 'K', footprint[y][x], "seed {seed} deck {deck}: ({x},{y}) is {ch:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn structures_stand_two_tiles_clear_of_walls_and_each_other() {
+        for seed in 1..300 {
+            for deck in 0..3 {
+                let Draft { layout, rooms, .. } = draft(seed, deck, 3);
+                let tiles = &layout.tiles;
+                for s in &layout.structures {
+                    let ((x, y), (w, h)) = (s.at, s.kind.size());
+                    let msg = format!("seed {seed} deck {deck}: {s:?}");
+                    // Inside one room, two tiles in from its walls.
+                    let room = rooms.iter().find(|room| room.contains(s.at)).unwrap_or_else(|| panic!("{msg} in no room"));
+                    assert!(x >= room.x + 2 && y >= room.y + 2 && x + w + 2 <= room.x + room.w && y + h + 2 <= room.y + room.h, "{msg} by a wall");
+                    // Nothing solid within two tiles of it, the walls or another structure.
+                    for (ty, row) in tiles.iter().enumerate().skip(y - 2).take(h + 4) {
+                        for (tx, &ch) in row.iter().enumerate().skip(x - 2).take(w + 4) {
+                            if !((x..x + w).contains(&tx) && (y..y + h).contains(&ty)) {
+                                assert!(is_open(ch), "{msg}: ({tx},{ty}) is {ch:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn structures_stay_out_of_the_special_rooms_and_fill_most_others() {
+        let (mut rooms_seen, mut fitted) = (0, 0);
+        let mut kinds = Vec::new();
+        for seed in 1..300 {
+            for deck in 0..3 {
+                let Draft { rooms, start, .. } = draft(seed, deck, 3);
+                let (layout, decorated) = decorated(seed, deck, 3);
+                for s in &layout.structures {
+                    assert!(decorated.iter().any(|room| room.contains(s.at)), "seed {seed} deck {deck}: {s:?} in a special room");
+                    assert!(!rooms[0].contains(s.at) && !rooms[start].contains(s.at));
+                    if !kinds.contains(&s.kind) {
+                        kinds.push(s.kind);
+                    }
+                }
+                rooms_seen += decorated.len();
+                fitted += decorated.iter().filter(|room| layout.structures.iter().any(|s| room.contains(s.at))).count();
+            }
+        }
+        for kind in StructureKind::ALL {
+            assert!(kinds.contains(&kind), "{kind:?} never turns up");
+        }
+        let share = fitted * 100 / rooms_seen;
+        assert!((55..=80).contains(&share), "{share}% of {rooms_seen} decorated rooms hold a structure");
+    }
+
+    #[test]
+    fn same_seed_same_structures() {
+        for deck in 0..3 {
+            let layout = generate(42, deck, 3);
+            assert!(!layout.structures.is_empty());
+            assert_eq!(layout.structures, generate(42, deck, 3).structures);
+        }
+        assert!((1..20).any(|seed| generate(seed, 1, 3).structures != generate(seed + 1, 1, 3).structures));
     }
 
     #[test]

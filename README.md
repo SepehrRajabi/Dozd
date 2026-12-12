@@ -13,10 +13,16 @@ nastier ones, and once the alarm is up, reinforcements come faster, in bigger
 waves, and with more of the heavy guards. LAN games always have
 reinforcements; in a solo raid they can be turned off under **SETTINGS**.
 
-Every deck is laid out fresh from the run's seed. Its rooms come in many
-kinds: plain, L-shaped or cross-shaped rooms, long galleries and great halls,
-some kept bare and others with pillars, a bulkhead down the middle, staggered
-rows of cargo to hide behind or a grid of columns.
+Every deck is laid out fresh from the run's seed. Decks are big, with roomy
+rooms of many kinds: plain, L-shaped or cross-shaped rooms, long galleries and
+great halls, some kept bare and others split by a bulkhead down the middle.
+Most are fitted out with set pieces: cargo containers lying or standing in a
+bay, stacked crates and tanks in storage, a reactor ringed by control desks
+and machinery, or rows of server racks. Each takes up a block of tiles and
+stops movement and shots just as a wall does, so they make cover for the crew
+and the guards alike.
+
+![Set pieces on each deck](docs/preview/structures.png)
 
 Every deck's main room holds a vault, and the deeper it is, the richer:
 

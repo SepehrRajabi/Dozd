@@ -957,7 +957,10 @@ mod tests {
                 let field = FlowField::toward_as(&grid, vec![far], Walker::Guard);
                 let sealed = field.step(&grid, grid.tile_center(near.0, near.1)).is_none();
                 grid.set_barred([]);
-                (sealed == sealing).then_some((*spot, across))
+                // Room to stand a few tiles out on either side, in plain sight.
+                let [a, b] = [-1.0, 1.0].map(|side| spot.centre + across * side * 6.0 * TILE);
+                let clear = !grid.is_solid_at(a) && !grid.is_solid_at(b) && grid.line_of_sight(a, b);
+                (sealed == sealing && clear).then_some((*spot, across))
             });
             let (spot, across) = found.unwrap_or_else(|| panic!("no doorway that seals: {sealing}"));
             let entity = self.spawned::<Blockade>(|commands| spawn_blocker(commands, Blockade::of(kind, spot.vertical, 0), spot.centre));

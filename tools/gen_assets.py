@@ -2537,6 +2537,920 @@ def strongroom_tiles(T: DeckTheme, seed, deck):
     return tiles
 
 
+# --------------------------------------------------------------------------
+# Set pieces: the big fittings rooms are furnished with, each one picture over
+# its footprint of solid 'K' tiles (see `StructureKind` in deckgen.rs), 16
+# pixels to a tile. Seen as the walls are, from above and a little south: a
+# lit top, and a front face along the bottom, taller the taller the thing
+# stands. Each deck draws them in its own steel, paint and light. They're drawn
+# a pixel in from the footprint's edge, which their dark outline takes. Lit
+# ones have a glow for the game to lay over the deck, and each has a soft
+# shadow (the same on every deck); both are centred on the footprint.
+# --------------------------------------------------------------------------
+
+# Each set piece's footprint in tiles, across then down: keep in step with
+# `StructureKind::size` in deckgen.rs.
+STRUCTURES = {
+    "container": (4, 2),
+    "container_upright": (2, 4),
+    "crates": (2, 2),
+    "tanks": (2, 3),
+    "reactor": (3, 3),
+    "servers": (4, 2),
+    "console": (3, 2),
+    "machinery": (3, 2),
+}
+# The ones with a light of their own: keep in step with `LIT_STRUCTURES` in room.rs.
+LIT_STRUCTURES = ["reactor", "servers", "console"]
+# How far past the footprint a glow and a shadow reach, in pixels, each side.
+GLOW_REACH = 24
+SHADOW_REACH = 4
+# Stencil lettering on the set pieces, 3x5.
+GLYPHS = {
+    **DIGITS,
+    **LETTERS,
+    "5": ["###", "#..", "###", "..#", "###"],
+    "6": ["###", "#..", "###", "#.#", "###"],
+    "8": ["###", "#.#", "###", "#.#", "###"],
+    "9": ["###", "#.#", "###", "..#", "###"],
+    "D": ["##.", "#.#", "#.#", "#.#", "##."],
+    "Z": ["###", "..#", ".#.", "#..", "###"],
+    "H": ["#.#", "#.#", "###", "#.#", "#.#"],
+    "O": [".#.", "#.#", "#.#", "#.#", ".#."],
+    "X": ["#.#", "#.#", ".#.", "#.#", "#.#"],
+}
+# Each deck's containers carry their own numbers.
+CONTAINER_NUMBERS = ["0417", "2930", "1856"]
+
+
+def fill(px, x0, y0, x1, y1, color):
+    """Fills a box, its edges included; `color` may be a function of x and y."""
+    for y in range(max(0, y0), min(len(px), y1 + 1)):
+        for x in range(max(0, x0), min(len(px[0]), x1 + 1)):
+            px[y][x] = color(x, y) if callable(color) else color
+
+
+def grain(base, seed, rough=1.0):
+    """Brushed steel as a fill (see `brushed`)."""
+    return lambda x, y: shade(
+        base,
+        rough
+        * (
+            (noise(x // 3, y // 3, seed) - 0.5) * 6
+            + (noise(x // 7, y, seed + 1) - 0.5) * 5
+            + (noise(x, y, seed + 2) - 0.5) * 3
+        ),
+    )
+
+
+def lit_box(px, x0, y0, x1, y1, color, hi=16, lo=-20):
+    """A flat box, lit along its top and left edges, shaded along the others."""
+    fill(px, x0, y0, x1, y1, color)
+    bevel(px, x0, y0, x1, y1, shade(color, hi), shade(color, lo))
+
+
+def screw(px, x, y, base):
+    """A small bolt head, 2x2."""
+    px[y][x] = shade(base, 40)
+    px[y][x + 1] = shade(base, 14)
+    px[y + 1][x] = shade(base, 4)
+    px[y + 1][x + 1] = shade(base, -30)
+
+
+def letters(px, text, x0, y0, color, seed, strength=0.7, keep=0.15):
+    """Worn stencilled text mixed into what's under it."""
+    for i, ch in enumerate(text):
+        for dy, line in enumerate(GLYPHS[ch]):
+            for dx, on in enumerate(line):
+                x, y = x0 + i * 4 + dx, y0 + dy
+                if on == "#" and noise(x, y, seed) > keep:
+                    px[y][x] = mix(px[y][x], color, strength)
+
+
+def cylinder(nx):
+    """How much to lighten an upright cylinder `nx` across it (-1 its left
+    edge, 1 its right): lit from the left, a highlight a third of the way in,
+    dark at the far edge."""
+    nz = math.sqrt(max(0.0, 1.0 - nx * nx))
+    tone = (0.45 * nz - 0.55 * nx) * 34 - 8
+    return tone + (16 if -0.62 < nx < -0.36 else 0)
+
+
+def hazard(x, y, T, period=4):
+    """The deck's warning stripes at a pixel."""
+    return T.paint if ((x + y) // (period // 2)) % 2 == 0 else shade(T.under, 8)
+
+
+def painted(T: DeckTheme):
+    """The deck's paint, dulled for a big painted surface."""
+    return mix(shade(T.paint, -70), T.face, 0.35)
+
+
+def finish(px, T: DeckTheme, seed, grime=0.7, scratches=3):
+    """`weather` what's drawn, leaving the clear pixels clear."""
+    drawn = [[c[3] > 0 for c in row] for row in px]
+    weather(px, T, seed, grime, scratches)
+    for row, mask in zip(px, drawn):
+        for x, on in enumerate(mask):
+            if not on:
+                row[x] = CLEAR
+
+
+def edged(px, color):
+    """Rings what's drawn with `color`, so it stands off the floor."""
+    h, w = len(px), len(px[0])
+    out = [row[:] for row in px]
+    for y in range(h):
+        for x in range(w):
+            if px[y][x][3]:
+                continue
+            near = ((x + dx, y + dy) for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+            if any(0 <= nx < w and 0 <= ny < h and px[ny][nx][3] for nx, ny in near):
+                out[y][x] = color
+    return out
+
+
+def layer(px, draw, T: DeckTheme, seed):
+    """Draws a piece on its own, weathered and outlined, over `px`, so pieces
+    stacked in front of each other each read."""
+    part = canvas(len(px[0]), len(px))
+    draw(part)
+    finish(part, T, seed, grime=0.6, scratches=2)
+    for y, row in enumerate(edged(part, T.under)):
+        for x, c in enumerate(row):
+            if c[3]:
+                px[y][x] = c
+
+
+def casting(px, x, y, T: DeckTheme):
+    """A container's corner casting, 4x3, with its twist-lock hole."""
+    lit_box(px, x, y, x + 3, y + 2, shade(T.steel, -2), 20, -24)
+    px[y + 1][x + 1] = px[y + 1][x + 2] = shade(T.under, 2)
+
+
+def container(T: DeckTheme, deck):
+    """A cargo container lying across, 64x32: a corrugated roof between its
+    rails, corner castings and its number stencilled on top, and its long side
+    ribbed, with a pair of side doors held shut by locking bars."""
+    w, h = 64, 32
+    px = canvas(w, h)
+    body = painted(T)
+    x0, x1, lip, y1 = 1, w - 2, 21, h - 2
+    for y in range(1, lip + 1):
+        for x in range(x0, x1 + 1):
+            rib = [16, 6, -4, -16][(x - x0) % 4]
+            px[y][x] = shade(body, rib + (noise(x // 2, y // 3, 701 + deck) - 0.5) * 8)
+    for y in range(1, lip + 1):
+        for x, tone in [(x0, 18), (x0 + 1, 6), (x0 + 2, -16), (x1 - 2, -8), (x1 - 1, 0), (x1, -22)]:
+            px[y][x] = shade(body, tone)
+    for x in range(x0, x1 + 1):
+        px[1][x] = shade(body, 22)
+        px[2][x] = shade(body, 4)
+        px[3][x] = shade(body, -20)
+        px[lip - 1][x] = shade(body, -6)
+        px[lip][x] = shade(body, 32)
+    # A lighter panel on the roof for the number.
+    fill(px, 14, 8, 45, 14, lambda x, y: shade(px[y][x], 6))
+    letters(px, f"DZ-{CONTAINER_NUMBERS[deck]}", 16, 9, mix(WHITE, body, 0.2), 702 + deck, keep=0.03)
+
+    # The long side: ribs, darker further down, between its corner posts.
+    for y in range(lip + 1, y1 + 1):
+        for x in range(x0, x1 + 1):
+            rib = [10, 2, -14][(x - x0) % 3]
+            px[y][x] = shade(body, rib - (y - lip) * 1.8 + (noise(x, y, 703 + deck) - 0.5) * 6)
+    for y in range(lip + 1, y1 + 1):
+        for x, tone in [(x0, 2), (x0 + 1, -8), (x0 + 2, -26), (x1 - 2, -26), (x1 - 1, -12), (x1, -30)]:
+            px[y][x] = shade(body, tone)
+    for x in range(x0, x1 + 1):
+        px[lip + 1][x] = shade(body, -34)
+        px[y1][x] = shade(body, -44)
+    # Side doors: their edges, four locking bars with a handle each, and the
+    # cams the bars turn in at top and bottom.
+    steel = shade(T.rim, -14)
+    for x in (37, 47, 57):
+        for y in range(lip + 2, y1):
+            px[y][x] = shade(body, -36)
+    for x in (40, 44, 50, 54):
+        for y in range(lip + 2, y1):
+            px[y][x] = steel
+            px[y][x + 1] = shade(body, -26)
+        px[lip + 2][x] = px[y1 - 1][x] = shade(steel, 34)
+        px[lip + 5][x + 1] = shade(steel, 16)
+        px[lip + 5][x + 2] = shade(steel, -20)
+    # A data plate.
+    lit_box(px, 7, lip + 3, 14, lip + 6, shade(T.steel, 18), 18, -24)
+    for y in (lip + 4, lip + 5):
+        for x in range(8, 13 if y == lip + 4 else 11):
+            px[y][x] = shade(T.steel, -16)
+    for x, y in [(x0, 1), (x1 - 3, 1), (x0, lip - 2), (x1 - 3, lip - 2), (x0, y1 - 2), (x1 - 3, y1 - 2)]:
+        casting(px, x, y, T)
+    finish(px, T, 704 + deck, grime=0.8, scratches=4)
+    return edged(px, T.under)
+
+
+def container_upright(T: DeckTheme, deck):
+    """A cargo container standing the long way down, 32x64: a corrugated roof
+    with its number on it, and its doors facing south, barred and hinged."""
+    w, h = 32, 64
+    px = canvas(w, h)
+    body = painted(T)
+    x0, x1, lip, y1 = 1, w - 2, 53, h - 2
+    for y in range(1, lip + 1):
+        for x in range(x0, x1 + 1):
+            rib = [16, 6, -4, -16][(y - 1) % 4]
+            px[y][x] = shade(body, rib + (noise(x // 3, y // 2, 711 + deck) - 0.5) * 8)
+    for y in range(1, lip + 1):
+        for x, tone in [(x0, 20), (x0 + 1, 6), (x0 + 2, -16), (x1 - 2, -8), (x1 - 1, 0), (x1, -22)]:
+            px[y][x] = shade(body, tone)
+    for x in range(x0, x1 + 1):
+        px[1][x] = shade(body, 22)
+        px[2][x] = shade(body, 4)
+        px[3][x] = shade(body, -20)
+        px[lip - 1][x] = shade(body, -6)
+        px[lip][x] = shade(body, 32)
+    fill(px, 6, 19, 25, 34, lambda x, y: shade(px[y][x], 6))
+    letters(px, "DZ-", 10, 21, mix(WHITE, body, 0.2), 712 + deck, keep=0.03)
+    letters(px, CONTAINER_NUMBERS[deck], 8, 28, mix(WHITE, body, 0.2), 713 + deck, keep=0.03)
+
+    # The door end: two leaves, four locking bars, hinges at the edges.
+    for y in range(lip + 1, y1 + 1):
+        for x in range(x0, x1 + 1):
+            rib = [6, 0, -8][(x - x0) % 3]
+            px[y][x] = shade(body, rib + 4 - (y - lip) * 1.6 + (noise(x, y, 714 + deck) - 0.5) * 6)
+    for y in range(lip + 1, y1 + 1):
+        for x, tone in [(x0, 2), (x0 + 1, -8), (x0 + 2, -26), (x1 - 2, -26), (x1 - 1, -12), (x1, -30)]:
+            px[y][x] = shade(body, tone)
+    for x in range(x0, x1 + 1):
+        px[lip + 1][x] = shade(body, -34)
+        px[lip + 2][x] = shade(body, -10)
+        px[y1][x] = shade(body, -44)
+    for y in range(lip + 2, y1):
+        px[y][15] = shade(body, -40)
+        px[y][16] = shade(body, 8)
+    steel = shade(T.rim, -14)
+    for x in (6, 11, 19, 24):
+        for y in range(lip + 2, y1):
+            px[y][x] = steel
+            px[y][x + 1] = shade(body, -26)
+        px[lip + 2][x] = px[y1 - 1][x] = shade(steel, 34)
+        px[lip + 5][x + 1] = shade(steel, 16)
+        px[lip + 5][x + 2] = shade(steel, -20)
+    for y in (lip + 3, y1 - 2):
+        px[y][x0 + 3] = px[y][x1 - 3] = shade(steel, 20)
+    for x, y in [(x0, 1), (x1 - 3, 1), (x0, lip - 2), (x1 - 3, lip - 2), (x0, y1 - 2), (x1 - 3, y1 - 2)]:
+        casting(px, x, y, T)
+    finish(px, T, 715 + deck, grime=0.8, scratches=4)
+    return edged(px, T.under)
+
+
+def crate(px, x0, y0, x1, y1, tall, wood, T: DeckTheme, seed, strap=None):
+    """A wooden crate: its lid of planks inside a batten frame with steel
+    corners, its side `tall` rows of planks crossed by a brace, and a strap
+    over both if it has one."""
+    lip = y1 - tall
+    # The lid's planks run down, the side's across.
+    for y in range(y0, lip + 1):
+        for x in range(x0, x1 + 1):
+            tone = 12 + [8, 2, -14][(x - x0) % 3] + (noise(x, y // 4, seed) - 0.5) * 10 + (noise(x, y, seed + 1) - 0.5) * 6
+            px[y][x] = shade(wood, tone)
+    bevel(px, x0, y0, x1, lip, shade(wood, 34), shade(wood, -16))
+    for x in range(x0 + 1, x1 + 1):
+        px[lip][x] = shade(wood, 40)
+    for y in range(lip + 1, y1 + 1):
+        for x in range(x0, x1 + 1):
+            tone = [-14, -20, -34][(y - lip - 1) % 3] - (y - lip) * 1.2 + (noise(x // 4, y, seed + 2) - 0.5) * 8
+            px[y][x] = shade(wood, tone)
+    for x in range(x0, x1 + 1):
+        px[lip + 1][x] = shade(wood, -34)
+        px[y1][x] = shade(wood, -42)
+    for y in range(lip + 1, y1 + 1):
+        px[y][x0] = shade(wood, 6)
+        px[y][x0 + 1] = shade(wood, -2)
+        px[y][x1 - 1] = shade(wood, -18)
+        px[y][x1] = shade(wood, -36)
+    # A brace from the bottom left to the top right of the side.
+    span = (x1 - 2) - (x0 + 2)
+    for i in range(span + 1):
+        x, y = x0 + 2 + i, y1 - 1 - round(i * (tall - 3) / span)
+        px[y][x] = shade(wood, 4)
+        if y + 1 < y1:
+            px[y + 1][x] = shade(wood, -32)
+    # Steel corners on the lid and down the side.
+    steel = mix(T.rim, T.steel, 0.35)
+    for cx, cy, sx, sy in [(x0, y0, 1, 1), (x1, y0, -1, 1), (x0, lip, 1, -1), (x1, lip, -1, -1)]:
+        for i in range(3):
+            px[cy][cx + sx * i] = shade(steel, 18 if sy > 0 else 26)
+            px[cy + sy * i][cx] = shade(steel, 10 if sx > 0 else -14)
+    for y in range(lip + 1, y1 + 1):
+        px[y][x0] = shade(steel, 4)
+        px[y][x1] = shade(steel, -26)
+    if strap:
+        mid = (x0 + x1) // 2
+        for y in range(y0, y1 + 1):
+            top = y <= lip
+            for x, tone in [(mid, 14 if top else 0), (mid + 1, -6 if top else -18)]:
+                px[y][x] = shade(strap, tone - (0 if top else (y - lip) * 1.5))
+        buckle = lip + 1 + tall // 2
+        for x in (mid - 1, mid, mid + 1, mid + 2):
+            px[buckle][x] = shade(steel, 30 if x < mid + 2 else -10)
+            px[buckle + 1][x] = shade(steel, -20)
+
+
+def case(px, x0, y0, x1, y1, tall, T: DeckTheme, seed):
+    """A ribbed hard case lying flat, latched in the deck's paint."""
+    shell = mix(T.steel, T.rim, 0.3)
+    lip = y1 - tall
+    fill(px, x0, y0, x1, lip, grain(shell, seed))
+    for y in range(y0 + 2, lip - 1, 2):
+        for x in range(x0 + 2, x1 - 1):
+            px[y][x] = shade(shell, -12)
+    bevel(px, x0, y0, x1, lip, shade(shell, 22), shade(shell, -20))
+    for x in range(x0 + 1, x1 + 1):
+        px[lip][x] = shade(shell, 30)
+    fill(px, x0, lip + 1, x1, y1, lambda x, y: shade(shell, -16 - (y - lip) * 3))
+    for x in range(x0, x1 + 1):
+        px[lip + 1][x] = shade(shell, -36)
+    for x in (x0 + 2, x1 - 3):
+        px[lip + 2][x] = px[lip + 2][x + 1] = T.paint
+        px[lip + 3][x] = px[lip + 3][x + 1] = shade(T.paint, -60)
+
+
+def crates(T: DeckTheme, deck):
+    """A stack of crates, 32x32: a big one with a small one on top, a middling
+    one beside it, and a hard case behind."""
+    px = canvas(32, 32)
+    wood = mix(rgb(152, 104, 60), T.steel, 0.2)
+    strap = mix(T.paint, T.steel, 0.25)
+    layer(px, lambda part: case(part, 18, 2, 29, 11, 4, T, 721 + deck), T, 725 + deck)
+    layer(px, lambda part: crate(part, 1, 9, 17, 30, 9, wood, T, 722 + deck, strap), T, 726 + deck)
+    # The small crate sits on the big one's lid, shading it.
+    for y in (16, 17):
+        for x in range(3, 15):
+            px[y][x] = shade(px[y][x], -26 if y == 16 else -12)
+    layer(px, lambda part: crate(part, 3, 2, 12, 15, 5, shade(wood, 6), T, 723 + deck), T, 727 + deck)
+    layer(px, lambda part: crate(part, 20, 14, 30, 30, 7, shade(wood, -6), T, 724 + deck, strap), T, 728 + deck)
+    # Arrows stencilled on the side of the middling one: this way up.
+    for x0 in (21, 26):
+        for dx, dy in [(1, 0), (0, 1), (1, 1), (2, 1), (1, 2), (1, 3)]:
+            px[25 + dy][x0 + dx] = mix(px[25 + dy][x0 + dx], T.paint, 0.6)
+    return px
+
+
+def tank(px, cx, color, label, T: DeckTheme, seed):
+    """An upright tank 14 wide on the `tanks` plinth: a domed lid with a valve,
+    bands round it, a gauge, its contents stencilled on and a striped skirt."""
+    rx, top, ry, foot = 7.0, 11, 4.0, 41
+    cols = [x for x in range(32) if abs(x - cx) < rx]
+    for x in cols:
+        nx = (x - cx) / rx
+        arc = math.sqrt(max(0.0, 1.0 - nx * nx))
+        tone = cylinder(nx)
+        bottom = foot + round(2 * arc)
+        for y in range(top, bottom + 1):
+            px[y][x] = shade(color, tone + (noise(x, y, seed) - 0.5) * 5)
+        # Bands, bowed as a ring round a cylinder seen from above is.
+        for y0 in (16, 31):
+            y = y0 + round(2 * arc)
+            px[y][x] = shade(color, tone - 26)
+            px[y + 1][x] = shade(color, tone + 12)
+        for y in range(34, 38):
+            y = y + round(2 * arc)
+            stripe = hazard(x, y - round(2 * arc), T)
+            px[y][x] = shade(stripe, tone * 0.7)
+        for y in range(bottom - 2, bottom + 1):
+            px[y][x] = shade(color, tone - 30 - (y - bottom + 2) * 6)
+        # The lid: lighter than the side, a lit rim along its front and the
+        # side shaded just under it.
+        rim = top + round(ry * arc)
+        px[rim + 1][x] = shade(color, tone - 24)
+        for y in range(int(top - ry), int(top + ry) + 1):
+            ny = (y - top) / ry
+            d = nx * nx + ny * ny
+            if d > 1.0:
+                continue
+            if d > 0.7:
+                px[y][x] = shade(color, 40 if ny > 0 else 4 - 14 * nx)
+            else:
+                px[y][x] = shade(color, 24 + (-nx * 0.6 - ny * 0.5) * 24)
+    c = int(cx)
+    # The valve on top, fed from the manifold behind.
+    pipe = T.pipe
+    for y in range(5, top):
+        for i, tone in enumerate([18, 0, -22]):
+            px[y][c - 1 + i] = shade(pipe, tone)
+    for i, tone in enumerate([24, 12, 0, -14, -26]):
+        px[top - 1][c - 2 + i] = shade(pipe, tone)
+    for x, y in [(c, top - 3), (c - 1, top - 2), (c + 1, top - 2)]:
+        px[y][x] = rgb(196, 52, 48)
+    px[top - 2][c] = rgb(250, 120, 100)
+    # A gauge on a stem, its needle in the red, and a plate saying what's in it.
+    for y in range(20, 25):
+        for x in range(c - 5, c):
+            d = math.hypot(x - (c - 3), y - 22)
+            if d < 1.5:
+                px[y][x] = rgb(226, 230, 222)
+            elif d < 2.4:
+                px[y][x] = shade(T.under, 14)
+    px[21][c - 2] = rgb(230, 50, 40)
+    px[22][c - 3] = rgb(40, 40, 46)
+    px[22][c] = shade(T.pipe, 10)
+    px[22][c + 1] = shade(T.pipe, -14)
+    lit_box(px, c - 4, 25, c + 4, 31, mix(WHITE, color, 0.35), 10, -40)
+    letters(px, label, c - 3, 26, shade(T.under, 10), seed + 1, strength=0.9, keep=0.05)
+
+
+def tanks(T: DeckTheme, deck):
+    """Two tanks on a plinth, 32x48, fed from a manifold behind them, a pipe
+    with a valve running down between."""
+    w, h = 32, 48
+    px = canvas(w, h)
+    base = shade(T.steel, -6)
+    fill(px, 1, 34, w - 2, 46, grain(base, 731 + deck))
+    for x in range(1, w - 1):
+        px[34][x] = shade(base, 18)
+        px[43][x] = shade(base, 30)
+        px[44][x] = shade(base, -30)
+        px[46][x] = shade(base, -40)
+    for y in range(44, 47):
+        for x in range(1, w - 1):
+            if y > 44:
+                px[y][x] = hazard(x, y, T)
+    pipe = T.pipe
+    for x in range(1, w - 1):
+        for i, tone in enumerate([22, 10, 0, -12, -26]):
+            px[1 + i][x] = shade(pipe, tone + (14 if x % 10 in (4, 5) else 0))
+    for y in range(5, 43):
+        px[y][15] = shade(pipe, 14)
+        px[y][16] = shade(pipe, -18)
+    for x, y in [(15, 24), (16, 24), (14, 25), (17, 25), (15, 26), (16, 26)]:
+        px[y][x] = rgb(196, 52, 48)
+    tank(px, 7.5, mix(T.rim, T.steel, 0.35), "O2", T, 732 + deck)
+    tank(px, 23.5, painted(T), "H2", T, 733 + deck)
+    finish(px, T, 734 + deck, grime=0.6, scratches=3)
+    return edged(px, T.under)
+
+
+def reactor(T: DeckTheme, deck):
+    """A reactor, 48x48: a squat round housing on a plinth striped at its edges,
+    a ring of vents round a window onto the glowing core, coolant pipes out
+    either side and lamps in the plinth's corners."""
+    w = h = 48
+    px = canvas(w, h)
+    base = shade(T.steel, -6)
+    lip, y1 = 40, 46
+    fill(px, 1, 1, w - 2, lip, grain(base, 741 + deck))
+    for y in range(1, lip + 1):
+        for x in range(1, w - 1):
+            edge = min(x - 1, y - 1, w - 2 - x, lip - y)
+            if 2 <= edge <= 4:
+                px[y][x] = shade(hazard(x, y, T), -14 if edge == 4 else 0)
+    bevel(px, 1, 1, w - 2, lip, shade(base, 20), shade(base, -22))
+    for x in range(1, w - 1):
+        px[lip][x] = shade(base, 32)
+        px[lip + 1][x] = shade(base, -34)
+        px[y1][x] = shade(base, -42)
+        for y in range(lip + 2, y1):
+            px[y][x] = shade(base, -12 - (y - lip) * 2 - (14 if x % 4 == 0 and lip + 2 < y < y1 - 1 else 0))
+    for x, y in [(6, 6), (40, 6), (6, 34), (40, 34)]:
+        lit_box(px, x - 1, y - 1, x + 2, y + 2, shade(T.steel, -20), -14, 18)
+        px[y][x] = px[y][x + 1] = mix(T.core, WHITE, 0.5)
+        px[y + 1][x] = px[y + 1][x + 1] = T.core
+
+    # Coolant pipes out to either side, ending in couplings.
+    pipe = mix(T.pipe, T.core, 0.12)
+    for x in range(2, w - 2):
+        for i, tone in enumerate([24, 12, 2, -12, -26]):
+            px[19 + i][x] = shade(pipe, tone + (14 if x % 6 == 0 else 0))
+    for x0 in (2, w - 6):
+        lit_box(px, x0, 17, x0 + 3, 25, shade(T.steel, 4), 22, -26)
+        screw(px, x0 + 1, 18, T.steel)
+        screw(px, x0 + 1, 23, T.steel)
+
+    housing = mix(T.steel, T.rim, 0.25)
+    cx, cy, rx, ry, tall = 23.5, 18.0, 17.0, 13.0, 8
+    for x in range(w):
+        nx = (x - cx) / rx
+        if abs(nx) >= 1.0:
+            continue
+        arc = math.sqrt(1.0 - nx * nx)
+        front = cy + ry * arc
+        tone = cylinder(nx)
+        for y in range(int(cy), int(front) + tall + 1):
+            below = y - front
+            if below < 0:
+                continue
+            c = shade(housing, tone - 6 - below * 1.5)
+            if x % 4 == 1 and 2 <= below <= tall - 2:
+                c = shade(housing, tone - 40)
+            elif x % 4 == 0 and 2 <= below <= tall - 2:
+                c = shade(housing, tone + 6)
+            if below < 1:
+                c = shade(housing, 30)
+            elif below > tall - 1:
+                c = shade(housing, -40)
+            px[y][x] = c
+        for y in range(int(cy - ry * arc), int(front) + 1):
+            ny = (y - cy) / ry
+            r = math.hypot(nx, ny)
+            if r > 1.0:
+                continue
+            ang = math.atan2(ny, nx)
+            if r > 0.88:
+                c = shade(housing, 30 if ny > 0.3 else 8 - 18 * (nx + ny))
+            elif r > 0.64:
+                slot = (ang / (2 * math.pi) * 20) % 1.0 < 0.45
+                c = mix(T.under, T.core, 0.25 * (0.88 - r) / 0.24) if slot else shade(housing, 4 - 10 * (nx + ny) + (noise(x, y, 742 + deck) - 0.5) * 6)
+            elif r > 0.6:
+                c = shade(housing, -24)
+            elif r > 0.46:
+                c = shade(housing, -8 - 16 * (nx + ny))
+            elif r > 0.4:
+                c = shade(T.under, 6)
+            else:
+                heat = (1.0 - r / 0.4) ** 1.2
+                c = mix(mix(T.core, T.under, 0.25), WHITE, heat * 0.85) if heat < 0.5 else mix(T.core, WHITE, heat)
+            px[y][x] = c
+    # Bars across the window, and bolts round its collar.
+    for d in range(-4, 5):
+        for x, y in [(int(cx) + d, int(cy)), (int(cx), int(cy) + d)]:
+            if abs(d) > 0:
+                px[y][x] = shade(T.under, 10)
+    for k in range(8):
+        a = k * math.pi / 4 + math.pi / 8
+        x, y = int(round(cx + 0.53 * rx * math.cos(a))), int(round(cy + 0.53 * ry * math.sin(a)))
+        px[y][x] = shade(housing, 40)
+    finish(px, T, 743 + deck, grime=0.5, scratches=3)
+    return edged(px, T.under)
+
+
+def servers(T: DeckTheme, deck):
+    """A bank of four server racks, 64x32: a cable tray along their tops past
+    a fan in each, and their fronts full of drive bays winking with lights."""
+    w, h = 64, 32
+    px = canvas(w, h)
+    rack = shade(T.steel, -16)
+    lid = shade(T.steel, -4)
+    lip, y1 = 15, h - 2
+    fill(px, 1, 1, w - 2, y1, shade(T.under, 6))
+    leds = [T.led, T.screen, T.screen, rgb(90, 240, 110), rgb(255, 70, 60)]
+    for i in range(4):
+        x0 = 1 + i * 16
+        x1 = x0 + 13 + (1 if i == 3 else 0)
+        fill(px, x0, 1, x1, lip, grain(lid, 751 + deck + i))
+        bevel(px, x0, 1, x1, lip, shade(lid, 18), shade(lid, -20))
+        for x in range(x0 + 1, x1 + 1):
+            px[lip][x] = shade(lid, 30)
+        # A fan in the lid, and its rack's number.
+        fx, fy = x0 + 4.5, 10.0
+        for y in range(6, 15):
+            for x in range(x0 + 1, x0 + 9):
+                r = math.hypot(x - fx, y - fy)
+                if r < 1.2:
+                    px[y][x] = shade(lid, 26)
+                elif r < 3.4:
+                    blade = (math.atan2(y - fy, x - fx) / (2 * math.pi) * 5 + r * 0.18) % 1.0 < 0.5
+                    px[y][x] = shade(lid, -10 if blade else -34)
+                elif r < 4.3:
+                    px[y][x] = shade(lid, 12 if y < fy else -22)
+        letters(px, str(i + 1), x0 + 9, 8, mix(T.screen, lid, 0.4), 752 + deck + i, keep=0.0)
+        # The front: a door frame round drive bays, a mesh strip and a handle.
+        for y in range(lip + 1, y1 + 1):
+            for x in range(x0, x1 + 1):
+                px[y][x] = shade(rack, 4 - (y - lip) * 0.8 + (noise(x, y, 753 + deck) - 0.5) * 4)
+        bevel(px, x0, lip + 1, x1, y1, shade(rack, 16), shade(rack, -22))
+        for x in range(x0, x1 + 1):
+            px[lip + 1][x] = shade(rack, -26)
+        for y in range(lip + 3, y1 - 1):
+            for x in (x0 + 2, x0 + 3):
+                px[y][x] = shade(rack, -24 if (x + y) % 2 else 6)
+        for b, y in enumerate(range(lip + 3, y1 - 3, 2)):
+            for x in range(x0 + 5, x1 - 1):
+                px[y][x] = shade(rack, -30)
+                px[y + 1][x] = shade(rack, 10)
+            for k, x in enumerate((x1 - 3, x1 - 5)):
+                pick = int(noise(i * 7 + k, b, 754 + deck) * 7)
+                px[y][x] = leds[pick] if pick < len(leds) else shade(rack, -10)
+        for y in range(y1 - 3, y1):
+            for x in range(x0 + 5, x1 - 1):
+                px[y][x] = shade(rack, -28 if y % 2 else 2)
+    # The cable tray, across the tops of them all.
+    cables = [rgb(150, 50, 50), rgb(50, 72, 130), mix(T.paint, T.steel, 0.2), rgb(70, 72, 78)]
+    for x in range(1, w - 1):
+        px[2][x] = shade(T.steel, 20)
+        for k, y in enumerate((3, 4)):
+            wave = (x // 5 + k) % len(cables)
+            px[y][x] = shade(cables[wave], 6 - k * 10)
+        px[5][x] = shade(T.steel, -10)
+        px[6][x] = shade(T.under, 12)
+    for x in range(3, w - 2, 8):
+        px[2][x] = px[3][x] = px[4][x] = px[5][x] = shade(T.steel, 30 if x % 16 == 3 else 8)
+    finish(px, T, 755 + deck, grime=0.4, scratches=2)
+    for i in range(4):
+        x0 = 1 + i * 16
+        x1 = x0 + 13 + (1 if i == 3 else 0)
+        for b, y in enumerate(range(lip + 3, y1 - 3, 2)):
+            for k, x in enumerate((x1 - 3, x1 - 5)):
+                pick = int(noise(i * 7 + k, b, 754 + deck) * 7)
+                if pick < len(leds):
+                    px[y][x] = leds[pick]
+    return edged(px, T.under)
+
+
+def console(T: DeckTheme, deck):
+    """A control desk, 48x32: three screens standing along its back, and on its
+    slope rows of buttons, sliders, a keyboard and a big red button."""
+    w, h = 48, 32
+    px = canvas(w, h)
+    frame = shade(T.steel, -10)
+    lit_box(px, 2, 1, w - 3, 13, frame, 18, -24)
+    glass = mix(T.under, T.screen, 0.14)
+    lit = T.screen
+    dim = mix(T.screen, T.under, 0.55)
+    screens = [(4, 14), (17, 30), (33, 43)]
+    for x0, x1 in screens:
+        fill(px, x0 - 1, 2, x1 + 1, 12, shade(T.under, 4))
+        for y in range(3, 12):
+            for x in range(x0, x1 + 1):
+                px[y][x] = glass if y % 2 else shade(glass, -5)
+    # A trace, a deck map with a blip on it, and lines of readout.
+    for x in range(4, 15):
+        y = 7 + round(2.2 * math.sin(x * 0.95 + deck))
+        px[y][x] = lit
+        px[y + 1][x] = dim
+    for x, y in [(4, 10), (6, 10), (8, 10), (10, 10), (12, 10), (14, 10)]:
+        px[y][x] = dim
+    for x0, y0, x1, y1 in [(18, 4, 22, 7), (24, 4, 29, 6), (18, 9, 25, 10), (27, 8, 29, 10)]:
+        for x in range(x0, x1 + 1):
+            px[y0][x] = px[y1][x] = dim
+        for y in range(y0, y1 + 1):
+            px[y][x0] = px[y][x1] = dim
+    px[5][20] = T.led
+    px[9][22] = WHITE
+    for y, length in [(4, 7), (6, 5), (8, 9), (10, 4)]:
+        for x in range(34, 34 + length):
+            px[y][x] = lit if x < 33 + length else dim
+    px[4][43] = WHITE
+
+    desk = mix(T.steel, T.rim, 0.15)
+    lip, y1 = 24, h - 2
+    for y in range(14, lip + 1):
+        for x in range(1, w - 1):
+            px[y][x] = shade(desk, (y - 14) * 1.2 - 6 + (noise(x, y, 761 + deck) - 0.5) * 4)
+    for x in range(1, w - 1):
+        px[14][x] = shade(desk, -26)
+        px[lip][x] = shade(desk, 30)
+    for y in range(14, lip + 1):
+        px[y][1] = shade(desk, 14)
+        px[y][w - 2] = shade(desk, -22)
+    # Sliders on the left.
+    for i, x in enumerate((4, 7, 10, 13)):
+        for y in range(16, 22):
+            px[y][x] = shade(desk, -34)
+        knob = 17 + (i * 3 + deck) % 4
+        px[knob][x] = shade(desk, 44)
+        px[knob][x + 1] = shade(desk, -20)
+    # A keyboard in the middle, keys over buttons in pairs.
+    lit_box(px, 17, 19, 30, 23, shade(desk, -24), -10, 14)
+    for y in (20, 22):
+        for x in range(18, 30):
+            px[y][x] = shade(desk, 24 if x % 2 else 4)
+    for i, x in enumerate(range(18, 30, 3)):
+        px[16][x] = px[16][x + 1] = [T.led, T.screen, rgb(255, 70, 60), WHITE][i]
+        px[17][x] = px[17][x + 1] = shade(desk, -20)
+    # A big red button, under a guard, and a row of lights.
+    for y in range(17, 22):
+        for x in range(36, 41):
+            d = math.hypot(x - 38, y - 19)
+            if d < 1.3:
+                px[y][x] = rgb(255, 120, 100)
+            elif d < 2.2:
+                px[y][x] = rgb(200, 40, 36)
+            elif d < 2.9:
+                px[y][x] = shade(T.under, 10)
+    for x in range(34, 45, 2):
+        px[22][x] = T.led if x % 4 else T.screen
+    # The front: side panels with vents, a dark knee space between.
+    for y in range(lip + 1, y1 + 1):
+        for x in range(1, w - 1):
+            px[y][x] = shade(desk, -14 - (y - lip) * 2.5)
+    for x in range(1, w - 1):
+        px[lip + 1][x] = shade(desk, -36)
+        px[y1][x] = shade(desk, -46)
+    fill(px, 16, lip + 2, 31, y1, shade(T.under, 8))
+    for x in range(16, 32):
+        px[lip + 2][x] = shade(T.under, 2)
+    for x0 in (4, 35):
+        for y in range(lip + 3, y1 - 1, 2):
+            for x in range(x0, x0 + 9):
+                px[y][x] = shade(desk, -40)
+    finish(px, T, 762 + deck, grime=0.35, scratches=2)
+    return edged(px, T.under)
+
+
+def machinery(T: DeckTheme, deck):
+    """A pump set, 48x32: an engine block with cylinder heads and a grille,
+    its flywheel on a pedestal to the left, an exhaust stack, and a pipe over
+    to a pump on the right, all bolted to a skid striped along its front."""
+    w, h = 48, 32
+    px = canvas(w, h)
+    skid = shade(T.steel, -12)
+    lip, y1 = 27, h - 2
+    fill(px, 1, 6, w - 2, lip, grain(skid, 771 + deck))
+    for y in range(8, lip, 3):
+        for x in range(2, w - 2):
+            if (x + y) % 6 == 0:
+                px[y][x] = shade(skid, 10)
+    bevel(px, 1, 6, w - 2, lip, shade(skid, 18), shade(skid, -22))
+    for x in range(1, w - 1):
+        px[lip][x] = shade(skid, 30)
+        px[lip + 1][x] = hazard(x, lip + 1, T)
+        px[lip + 2][x] = shade(hazard(x, lip + 2, T), -30)
+        px[y1][x] = shade(skid, -44)
+    for x, y in [(3, 8), (43, 8), (3, 24), (43, 24)]:
+        screw(px, x, y, skid)
+
+    # The engine block: cylinder heads on top, a grille in its face.
+    block = mix(T.steel, T.paint, 0.28)
+    bx0, bx1, btop, blip, bfoot = 17, 35, 5, 14, 25
+    fill(px, bx0, btop, bx1, blip, grain(shade(block, 6), 772 + deck))
+    bevel(px, bx0, btop, bx1, blip, shade(block, 24), shade(block, -22))
+    for x in range(bx0 + 1, bx1 + 1):
+        px[blip][x] = shade(block, 32)
+    for y in range(blip + 1, bfoot + 1):
+        for x in range(bx0, bx1 + 1):
+            px[y][x] = shade(block, -6 - (y - blip) * 1.6 + (noise(x, y, 773 + deck) - 0.5) * 4)
+    for x in range(bx0, bx1 + 1):
+        px[blip + 1][x] = shade(block, -32)
+        px[bfoot][x] = shade(block, -42)
+    for y in range(blip + 1, bfoot + 1):
+        px[y][bx0] = shade(block, 4)
+        px[y][bx1] = shade(block, -34)
+    for y in range(blip + 3, bfoot - 2):
+        for x in range(bx0 + 3, bx1 - 2):
+            px[y][x] = shade(block, -36 if y % 2 else 4)
+    lit_box(px, 24, bfoot - 2, 28, bfoot - 1, shade(T.rim, -10), 20, -20)
+    for hx in (19, 25, 31):
+        lit_box(px, hx, btop + 2, hx + 3, blip - 2, shade(block, 14), 20, -26)
+        for y in range(btop + 4, blip - 2, 2):
+            px[y][hx + 1] = px[y][hx + 2] = shade(block, -6)
+        px[btop + 2][hx] = shade(T.rim, 20)
+    # The exhaust stack, rising at the back.
+    for y in range(1, btop + 2):
+        for x in range(32, 36):
+            px[y][x] = shade(T.pipe, [16, 4, -10, -24][x - 32])
+    px[1][33] = px[1][34] = shade(T.under, 0)
+    px[2][33] = shade(T.under, 6)
+
+    # A pipe over to the pump, and the pump: an upright drum with flanges.
+    for x in range(bx1 + 1, 41):
+        for i, tone in enumerate([22, 8, -6, -24]):
+            px[7 + i][x] = shade(T.pipe, tone + (14 if x == 37 else 0))
+    pump = mix(T.steel, T.rim, 0.3)
+    cx, rx, ptop, pfoot = 41.5, 4.6, 9, 24
+    for x in range(w):
+        nx = (x - cx) / rx
+        if abs(nx) >= 1.0:
+            continue
+        arc = math.sqrt(1.0 - nx * nx)
+        tone = cylinder(nx)
+        for y in range(ptop, pfoot + round(1.5 * arc) + 1):
+            c = shade(pump, tone + (noise(x, y, 774 + deck) - 0.5) * 5)
+            if y in (14 + round(1.5 * arc), 20 + round(1.5 * arc)):
+                c = shade(pump, tone + 22)
+            elif y in (15 + round(1.5 * arc), 21 + round(1.5 * arc)):
+                c = shade(pump, tone - 26)
+            px[y][x] = c
+        for y in range(int(ptop - 2.5 * arc), int(ptop + 2.5 * arc) + 1):
+            ny = (y - ptop) / 2.5
+            if nx * nx + ny * ny <= 1.0:
+                px[y][x] = shade(pump, 28 if ny > 0.4 else 8 - 16 * nx)
+    px[ptop][41] = px[ptop][42] = shade(T.under, 10)
+    for y in range(16, 20):
+        for x in range(39, 44):
+            d = math.hypot(x - 41, y - 17.5)
+            if d < 1.2:
+                px[y][x] = rgb(226, 230, 222)
+            elif d < 2.0:
+                px[y][x] = shade(T.under, 14)
+    px[17][41] = rgb(230, 50, 40)
+
+    # The flywheel's pedestal, then the wheel, facing south.
+    lit_box(px, 4, 17, 14, 21, shade(skid, 12), 18, -20)
+    fill(px, 4, 22, 14, 25, lambda x, y: shade(skid, -10 - (y - 22) * 4))
+    wx, wy = 9.0, 13.5
+    wheel = mix(T.steel, T.rim, 0.35)
+    for y in range(4, 24):
+        for x in range(1, 18):
+            dx, dy = x - wx, y - wy
+            r = math.hypot(dx, dy)
+            lit = -(dx + dy) / max(r, 1.0)
+            if r < 1.4:
+                px[y][x] = shade(wheel, 40)
+            elif r < 2.6:
+                px[y][x] = shade(wheel, 6 + 14 * lit)
+            elif r < 6.0:
+                spoke = (math.atan2(dy, dx) / (2 * math.pi) * 5) % 1.0
+                if spoke < 0.16 or spoke > 0.94:
+                    px[y][x] = shade(wheel, 10 * lit)
+                else:
+                    px[y][x] = shade(T.under, 6)
+            elif r < 7.0:
+                px[y][x] = shade(wheel, -16 + 10 * lit)
+            elif r < 8.4:
+                px[y][x] = shade(wheel, 6 + 26 * lit)
+    # The shaft from the wheel into the block.
+    for x in range(int(wx) + 8, bx0):
+        px[13][x] = shade(T.steel, 30)
+        px[14][x] = shade(T.steel, -6)
+        px[15][x] = shade(T.under, 10)
+    finish(px, T, 775 + deck, grime=0.7, scratches=3)
+    return edged(px, T.under)
+
+
+def structure_glow(name, T: DeckTheme):
+    """The light a set piece throws, as wide as its picture and `GLOW_REACH`
+    more on each side, centred on it the same way."""
+    w, h = (n * SIZE for n in STRUCTURES[name])
+    reach = GLOW_REACH
+    px = canvas(w + 2 * reach, h + 2 * reach)
+
+    def light(x, y, color, a):
+        a = int(min(255, a))
+        if a > px[y][x][3]:
+            px[y][x] = color[:3] + (a,)
+
+    def pool(cx, cy, color, peak, radius, power=1.6):
+        for y in range(len(px)):
+            for x in range(len(px[0])):
+                t = max(0.0, 1.0 - math.hypot(x - cx - reach, y - cy - reach) / radius)
+                if t:
+                    light(x, y, color, peak * t ** power)
+
+    def below(x0, x1, y0, color, peak, depth):
+        """Light falling on the floor south of a lit front, from `y0` down."""
+        for y in range(y0 + reach, len(px)):
+            for x in range(len(px[0])):
+                lx = x - reach
+                across = 1.0 if x0 <= lx <= x1 else max(0.0, 1.0 - min(abs(lx - x0), abs(lx - x1)) / 8.0)
+                down = max(0.0, 1.0 - (y - y0 - reach) / depth) ** 1.7
+                light(x, y, color, peak * across ** 2 * down)
+
+    if name == "reactor":
+        pool(23.5, 18.0, mix(T.core, WHITE, 0.3), 150, 9.0, 1.2)
+        pool(23.5, 18.0, T.core, 96, 40.0, 1.7)
+        for x, y in [(6.5, 6.5), (40.5, 6.5), (6.5, 34.5), (40.5, 34.5)]:
+            pool(x, y, T.core, 80, 8.0)
+    elif name == "servers":
+        below(1, w - 2, h, T.screen, 44, 20)
+        pool(w / 2, h - 8, T.screen, 26, 34.0, 2.0)
+    elif name == "console":
+        pool(24.0, 7.0, T.screen, 54, 26.0, 1.6)
+        below(4, w - 5, h, T.screen, 30, 16)
+    return px
+
+
+def structure_shadow(px):
+    """The soft shadow a set piece casts on the floor round it: its shape
+    nudged down and right and blurred, `SHADOW_REACH` wider on each side."""
+    reach = SHADOW_REACH
+    h, w = len(px) + 2 * reach, len(px[0]) + 2 * reach
+    mask = [[0.0] * w for _ in range(h)]
+    for y, row in enumerate(px):
+        for x, c in enumerate(row):
+            if c[3]:
+                mask[y + reach + 2][x + reach + 1] = 1.0
+    for _ in range(2):
+        mask = [
+            [sum(mask[yy][xx] for yy in range(max(0, y - 1), min(h, y + 2)) for xx in range(max(0, x - 1), min(w, x + 2))) / 9.0 for x in range(w)]
+            for y in range(h)
+        ]
+    return [[(0, 0, 0, int(100 * m)) if m > 0.02 else CLEAR for m in row] for row in mask]
+
+
+STRUCTURE_ART = {
+    "container": container,
+    "container_upright": container_upright,
+    "crates": crates,
+    "tanks": tanks,
+    "reactor": reactor,
+    "servers": servers,
+    "console": console,
+    "machinery": machinery,
+}
+
+
+def structure_tiles(T: DeckTheme, deck):
+    """Every set piece one deck needs, and the glows of the lit ones, by file name."""
+    tiles = {}
+    for name, art in STRUCTURE_ART.items():
+        px = art(T, deck)
+        assert (len(px[0]), len(px)) == tuple(n * SIZE for n in STRUCTURES[name]), name
+        tiles[f"structure_{name}"] = px
+    for name in LIT_STRUCTURES:
+        tiles[f"structure_{name}_glow"] = structure_glow(name, T)
+    return tiles
+
+
 # How often each look turns up; keep these in step with `draw_deck` in room.rs.
 FLOOR_WEIGHTS = [34, 14, 14, 10, 22, 6]
 FLOOR_ACCENT = 5
@@ -2603,8 +3517,8 @@ PREVIEW_PLAN = [
     "##.v..,,,,,,,,...LL.##",
     "##....,,,,,,,,...LL.##",
     "##..................##",
-    "##..##........=====.##",
-    "##..##........=====.##",
+    "##..KK..KKK...=====.##",
+    "##..KK..KKK...=====.##",
     "##............=====.##",
     "#######,,,,###########",
     "#######,,,,###########",
@@ -2612,11 +3526,26 @@ PREVIEW_PLAN = [
 ]
 
 
+# The set pieces on the plan's 'K' tiles: which, and their top-left tile.
+PREVIEW_STRUCTURES = [("crates", 4, 8), ("console", 8, 8)]
+
+
+def lay_structure(img, tiles, shared, name, col, row, later):
+    """Lays a set piece over its footprint as `draw_deck` does: its shadow and
+    picture now, its light (if it has one) with the lamps' in `later`."""
+    w, h = (n * SIZE for n in STRUCTURES[name])
+    x, y = col * SIZE, row * SIZE
+    blend(img, shared[f"structure_{name}_shadow"], x - SHADOW_REACH, y - SHADOW_REACH)
+    blend(img, tiles[f"structure_{name}"], x, y)
+    if name in LIT_STRUCTURES:
+        later.append((tiles[f"structure_{name}_glow"], x - GLOW_REACH, y - GLOW_REACH))
+
+
 def station_preview(sets, shared):
     """A mock room drawn the way `draw_deck` draws one, in each deck's set."""
     plan = PREVIEW_PLAN
     rows, cols = len(plan), len(plan[0])
-    is_floor = lambda r, c: 0 <= r < rows and 0 <= c < cols and plan[r][c] not in "#D"
+    is_floor = lambda r, c: 0 <= r < rows and 0 <= c < cols and plan[r][c] not in "#DK"
     family = lambda ch: {",": 1, "=": 2}.get(ch, 0)
     out = []
     for deck, tiles in enumerate(sets):
@@ -2660,10 +3589,34 @@ def station_preview(sets, shared):
                     for key, (dr, dc) in [("shade_n", (-1, 0)), ("shade_w", (0, -1)), ("shade_e", (0, 1))]:
                         if not is_floor(r + dr, c + dc):
                             blend(img, shared[key], c * SIZE, r * SIZE)
+        for name, col, row in PREVIEW_STRUCTURES:
+            lay_structure(img, tiles, shared, name, col, row, later)
         for spill_px, x, y in later:
             blend(img, spill_px, x, y)
         out.append(img)
     return out
+
+
+def structure_preview(sets, shared):
+    """Every set piece on a stretch of plain floor, a row for each deck."""
+    gap = 1
+    cols = sum(w for w, _ in STRUCTURES.values()) + gap * (len(STRUCTURES) + 1)
+    rows = max(h for _, h in STRUCTURES.values()) + 2 * gap
+    img = []
+    for deck, tiles in enumerate(sets):
+        part = [[rgb(6, 7, 10) for _ in range(cols * SIZE)] for _ in range(rows * SIZE)]
+        for r in range(rows):
+            for c in range(cols):
+                blend(part, tiles["floor_" + panel_pick(c, r, 1, FLOOR_WEIGHTS, FLOOR_ACCENT)], c * SIZE, r * SIZE)
+        later = []
+        col = gap
+        for name, (w, h) in STRUCTURES.items():
+            lay_structure(part, tiles, shared, name, col, rows - gap - h, later)
+            col += w + gap
+        for glow, x, y in later:
+            blend(part, glow, x, y)
+        img.extend(part)
+    return img
 
 # --------------------------------------------------------------------------
 # The vault keeper and its gate. The keeper is drawn in near-neutral steel so
@@ -3956,12 +4909,15 @@ def main():
     for deck, theme in enumerate(DECK_THEMES):
         tiles = deck_tiles(theme, 1 + deck)
         tiles.update(strongroom_tiles(theme, 1 + deck, deck))
+        tiles.update(structure_tiles(theme, deck))
         sets.append(tiles)
         for name, px in tiles.items():
             write_png(ROOT / "tiles" / f"deck_{deck}" / f"{name}.png", px)
     shared = floor_shadows()
     shared.update(floor_lips())
     shared.update({f"decal_{name}": px for name, px in floor_decals().items()})
+    # A set piece's outline is the same on every deck, so one shadow does.
+    shared.update({f"structure_{name}_shadow": structure_shadow(sets[0][f"structure_{name}"]) for name in STRUCTURES})
     for name, px in shared.items():
         write_png(ROOT / "tiles" / f"{name}.png", px)
 
@@ -4086,6 +5042,7 @@ def main():
         contact_sheet([player, engineer, bulwark, hacker, doctor, sentry, mine, mine_light]),
     )
     write_png(PREVIEW / "station.png", contact_sheet(station_preview(sets, shared), scale=2))
+    write_png(PREVIEW / "structures.png", contact_sheet([structure_preview(sets, shared)], scale=2))
     write_png(PREVIEW / "logo.png", contact_sheet([title], scale=8))
     write_png(PREVIEW / "enemies.png", contact_sheet(list(enemies.values())))
     write_png(PREVIEW / "boss.png", contact_sheet([keeper, hand, stalker, gate, gate_open]))

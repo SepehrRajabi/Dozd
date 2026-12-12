@@ -9,7 +9,7 @@ use crate::boss::{KeeperKind, spawn_keeper};
 use crate::breach::{spawn_breach, spawn_open_gate};
 use crate::challenge::Challenge;
 use crate::combat::{Health, Noise};
-use crate::deckgen::{self, Layout};
+use crate::deckgen::{self, Layout, Structure};
 use crate::enemies::{Enemy, EnemyKind, spawn_enemy};
 use crate::kiosk::{Blockade, BlockadeKind, spawn_blocker, spawn_tank, spawn_vending};
 use crate::loot::{LootKind, spawn_loot};
@@ -31,6 +31,7 @@ const CARRIED_HALF: f32 = 6.0;
 // '#' wall   'D' door   '.' floor   ',' grate   '=' hazard (escape pad)   'v' vent
 // 'L' lift down   'u' lift shaft the crew arrived by   'V' vault (2x2, one per deck)
 // 'G' vault gate (2 tiles, the only way into the vault room; open once its keeper is down)
+// 'K' a set piece's footprint, solid (`Layout::structures` says which and where)
 // loot: c chip, i ingot, x crystal, r relic, p plasma, w crate
 // guards: d sentry drone, s stalker, h warden, b brute, g herald, z conductor
 // perks: 1 overdrive, 2 nano patch, 3 shock field, 4 cloak, 5 recharge, 6 resupply
@@ -108,6 +109,8 @@ pub struct RoomGrid {
     gate_open: bool,
     /// The deck's blockades, across doorways where corridors meet rooms.
     pub blockades: Vec<BlockadeSpot>,
+    /// The set pieces standing in the deck's rooms, over their 'K' tiles.
+    pub structures: Vec<Structure>,
     /// Host only: tiles a raised blockade bars to the station's guards, one
     /// flag per tile, row by row (see `kiosk.rs`, which keeps this in step).
     barred: Vec<bool>,
@@ -596,6 +599,7 @@ fn build_grid(layout: Layout) -> RoomGrid {
         },
         gate_open: false,
         blockades: Vec::new(),
+        structures: layout.structures.clone(),
         barred: vec![false; rows * cols],
         barred_tiles: Vec::new(),
         bars: 0,
@@ -649,6 +653,9 @@ const DECAL_WEIGHTS: [[u32; 10]; 3] = [
 ];
 /// Percent of plain floor tiles with a decal on them.
 const DECAL_CHANCE: u32 = 11;
+/// Set pieces with a light of their own (`structure_<name>_glow`); keep in
+/// step with tools/gen_assets.py.
+const LIT_STRUCTURES: [&str; 3] = ["reactor", "servers", "console"];
 
 // The vault room is fitted out as a strongroom (`sprites/tiles/deck_N/vault_*`):
 // armour plate inside a band of grating, a seal round the vault, conduits out
@@ -819,6 +826,18 @@ fn draw_deck(_: On<DeckBuilt>, mut commands: Commands, assets: Res<AssetServer>,
                     }
                 }
             }
+        }
+    }
+    // The rooms' set pieces: each one picture over its footprint, its shadow
+    // on the floor under it and, if it's lit, its light over everything.
+    for structure in &grid.structures {
+        let (name, (w, h)) = (structure.kind.name(), structure.kind.size());
+        let (col, row) = structure.at;
+        let centre = grid.tile_center(col, row) + Vec2::new((w - 1) as f32 * TILE / 2.0, -((h - 1) as f32) * TILE / 2.0);
+        decal_layer.push(stamp(&shared(&format!("structure_{name}_shadow")), centre));
+        fittings.push(stamp(&tile(&format!("structure_{name}")), centre));
+        if LIT_STRUCTURES.contains(&name) {
+            glow_layer.push(stamp(&tile(&format!("structure_{name}_glow")), centre));
         }
     }
     dress_strongroom(&grid, &tile, &mut decal_layer, &mut fittings, &mut glow_layer);

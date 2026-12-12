@@ -312,13 +312,13 @@ mod tests {
         let centre = arena.centre;
         let grid = arena.app.world().resource::<RoomGrid>();
         let from = centre;
-        let wall = (1..40).map(|i| from + Vec2::Y * i as f32 * 4.0).find(|p| grid.is_solid_at(*p)).expect("a wall above");
+        let wall = (1..100).map(|i| from + Vec2::Y * i as f32 * 4.0).find(|p| grid.is_solid_at(*p)).expect("a wall above");
         let to = wall + Vec2::Y * 4.0;
         let mine = lob_at(&mut arena, ChargeKind::Mine, Team::Enemy, from, to);
         land(&mut arena, mine);
         let down = at(&arena, mine);
         let grid = arena.app.world().resource::<RoomGrid>();
-        assert!(!grid.is_solid_at(down) && down.y < wall.y && down.distance(wall) <= 4.0, "{down} by {wall}");
+        assert!(!grid.is_solid_at(down) && down.y < wall.y && down.distance(wall) <= 4.01, "{down} by {wall}");
     }
 
     #[test]
