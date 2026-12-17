@@ -232,9 +232,10 @@ fn in_reach(
 
 /// What E does at `fixture` with `credits` in the haul and `pick` picked on
 /// a vending machine's menu, and in what colour, for the pirate `you` (their
-/// `Player::owner`, and the slot of the gun in their hand).
-fn fixture_prompt(fixture: Fixture, credits: u32, pick: PerkKind, you: (u64, usize)) -> (String, Color) {
-    let (owner, slot) = you;
+/// `Player::owner` and guns, once they have them).
+fn fixture_prompt(fixture: Fixture, credits: u32, pick: PerkKind, you: (u64, Option<&Arsenal>)) -> (String, Color) {
+    let (owner, arsenal) = you;
+    let slot = arsenal.map_or(0, Arsenal::current);
     match fixture {
         Fixture::Vending(m) if !m.ready() => (format!("Restocking  -  {}s", m.restock), hud::DIM),
         Fixture::Vending(m) if credits < m.price(pick) => {
@@ -268,6 +269,11 @@ fn fixture_prompt(fixture: Fixture, credits: u32, pick: PerkKind, you: (u64, usi
         Fixture::Lucky(l) if l.rolling => ("Rolling...".into(), LUCKY_COLOR),
         Fixture::Lucky(l) if let Some(prize) = l.waiting_for(owner) => {
             let line = match prize {
+                // One already carried is boosted where it is, whatever's in hand.
+                LuckyPrize::Gun(kind) if let Some((at, boosted)) = arsenal.and_then(|a| a.slot_of(kind)) => {
+                    let what = if boosted { "Refill" } else { "Upgrade to" };
+                    format!("{what} {} in slot {}  ({}s)", prize.name(), at + 1, l.offer)
+                }
                 LuckyPrize::Gun(_) => format!("Take {} into slot {}  ({}s)", prize.name(), slot + 1, l.offer),
                 LuckyPrize::Perk(_) => format!("Put {} on slot {}  ({}s)", prize.name(), slot + 1, l.offer),
             };
@@ -417,7 +423,7 @@ fn update_hud(
 ) {
     let Some(player) = player else { return };
     let (player, transform, pick, arsenal) = *player;
-    let you = (player.owner, arsenal.map_or(0, Arsenal::current));
+    let you = (player.owner, arsenal);
     haul_text.set_if_neq(Text(hud::credits(player.credits)));
     let items = if player.items == 1 { "1 item".into() } else { format!("{} items", player.items) };
     items_text.set_if_neq(Text(items));
@@ -533,9 +539,11 @@ fn update_shop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guns::GunKind;
 
     /// The local pirate in these prompts: who they are, and the slot in hand.
-    const YOU: (u64, usize) = (7, 1);
+    const OWNER: u64 = 7;
+    const YOU: (u64, Option<&Arsenal>) = (OWNER, None);
     use crate::kiosk::ACID_COLOR;
 
     #[test]
@@ -587,16 +595,26 @@ mod tests {
         let lost = LuckyBox { prize: None, ..cooling };
         assert_eq!(fixture_prompt(Fixture::Lucky(lost), 5000, pick, YOU).0, "Lucky box  -  ready in 6s");
         // A gun waits for whoever paid to take it into the slot in their hand.
-        let gun = crate::survival::LuckyPrize::Gun(crate::guns::GunKind::PulseRifle);
-        let waiting = LuckyBox { cooldown: 7, prize: Some(gun), offer: 5, taker: Some(YOU.0), ..ready };
+        let gun = crate::survival::LuckyPrize::Gun(GunKind::PulseRifle);
+        let mut arsenal = Arsenal::new(&[GunKind::BlasterPistol, GunKind::ScatterCannon]);
+        arsenal.select(1);
+        let you = (OWNER, Some(&arsenal));
+        let waiting = LuckyBox { cooldown: 7, prize: Some(gun), offer: 5, taker: Some(OWNER), ..ready };
         assert_eq!(
-            fixture_prompt(Fixture::Lucky(waiting), 0, pick, YOU),
+            fixture_prompt(Fixture::Lucky(waiting), 0, pick, you),
             ("Take PULSE RIFLE MK II into slot 2  (5s)".to_string(), gun.color())
         );
         let endless = crate::survival::LuckyPrize::Perk(PerkKind::Overdrive);
         let overdrive = LuckyBox { prize: Some(endless), ..waiting };
-        assert_eq!(fixture_prompt(Fixture::Lucky(overdrive), 0, pick, YOU).0, "Put OVERDRIVE FOR THE RUN on slot 2  (5s)");
-        let theirs = LuckyBox { taker: Some(YOU.0 + 1), ..waiting };
-        assert_eq!(fixture_prompt(Fixture::Lucky(theirs), 5000, pick, YOU).0, "PULSE RIFLE MK II  -  not yours  (5s)");
+        assert_eq!(fixture_prompt(Fixture::Lucky(overdrive), 0, pick, you).0, "Put OVERDRIVE FOR THE RUN on slot 2  (5s)");
+        let theirs = LuckyBox { taker: Some(OWNER + 1), ..waiting };
+        assert_eq!(fixture_prompt(Fixture::Lucky(theirs), 5000, pick, you).0, "PULSE RIFLE MK II  -  not yours  (5s)");
+        // One they carry already is boosted where it is, not in the slot in
+        // hand; and one that's a MK II already, refilled.
+        let mut arsenal = Arsenal::new(&[GunKind::BlasterPistol, GunKind::PulseRifle]);
+        let line = |arsenal: &Arsenal| fixture_prompt(Fixture::Lucky(waiting), 0, pick, (OWNER, Some(arsenal))).0;
+        assert_eq!(line(&arsenal), "Upgrade to PULSE RIFLE MK II in slot 2  (5s)");
+        arsenal.grant_boosted(GunKind::PulseRifle);
+        assert_eq!(line(&arsenal), "Refill PULSE RIFLE MK II in slot 2  (5s)");
     }
 }

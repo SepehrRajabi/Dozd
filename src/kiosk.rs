@@ -1546,6 +1546,11 @@ mod tests {
         let start = spot.centre - across * 2.0 * TILE;
         deck.put(pirate, spot.centre + across * 5.0 * TILE);
         let guard = deck.hunter(EnemyKind::Stalker, start);
+        // Nobody's hacked yet, so nobody needs the crew's own paths.
+        deck.run(0.1);
+        let crew_paths = |deck: &Deck| deck.app.world().resource::<crate::room::CrewPaths>().0.step(deck.app.world().resource::<RoomGrid>(), start);
+        assert!(crew_paths(&deck).is_none(), "worked out for nobody");
+        deck.put(guard, start);
         deck.app.world_mut().get_mut::<Enemy>(guard).unwrap().hack();
         deck.press_raise(blockade);
         assert!(deck.blockade_state(blockade).raised());

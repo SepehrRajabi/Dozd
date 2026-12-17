@@ -463,7 +463,7 @@ fn reset_mission(
     *lift = Lift::default();
     *settlement = Settlement::default();
     let text = match (*run_mode, &*mode) {
-        (RunMode::Survival, _) => "SURVIVAL  -  hold out against rounds of guards. Lucky boxes sell MK II guns and perks for the run",
+        (RunMode::Survival, _) => "SURVIVAL  -  hold out against rounds of guards. Lucky boxes sell MK II guns and lasting perks",
         (RunMode::Heist, NetMode::Solo) => "Crack each deck's vault, ride the lift down to richer ones, or hold a pad to get out",
         _ => "The lift waits for the whole crew. Leave by a pad early and keep only your own haul; \
               the crew who finish split theirs, +25% per leaver",

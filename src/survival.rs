@@ -1,7 +1,7 @@
 //! Survival: a run on one deck against rounds of guards that grow every time,
 //! instead of a heist. Chosen in the menu for a solo run, or by the host in the
 //! crew lobby. Lucky boxes on the deck sell a roll, out of the haul, for a
-//! boosted gun or a perk that lasts the rest of the run. Each pirate who
+//! boosted gun or a perk that lasts the run or the round. Each pirate who
 //! survives three rounds in a row (and every three after) gets credits, is
 //! patched up and has every gun refilled.
 //!
@@ -104,6 +104,8 @@ const CREW_ALIVE: usize = 4;
 const ROUND_THREAT: f32 = 0.35;
 /// How many times the guards a surge round sends (every other round).
 pub const SURGE: f32 = 1.5;
+/// Seconds the banner announcing a round stays up.
+pub const ROUND_BANNER: f32 = 3.0;
 /// The round banners' colour.
 const ROUND_COLOR: Color = Color::srgb(1.0, 0.55, 0.35);
 /// The streak reward's popup and banner colour.
@@ -151,11 +153,28 @@ pub fn streak_pays(streak: u8) -> bool {
     streak > 0 && streak.is_multiple_of(STREAK_LENGTH)
 }
 
-/// A lucky box's prize, from `rng` alone: a gun `GUN_ODDS` of the time,
-/// any of them but the Annihilator alike, otherwise any perk alike.
-pub fn roll_prize(rng: &mut Rng) -> LuckyPrize {
+/// Whether `prize` would do nothing for a pirate who has `perks` and
+/// `arsenal`: it's theirs for the run already.
+fn wasted(prize: LuckyPrize, perks: &Perks, arsenal: &Arsenal) -> bool {
+    match prize {
+        LuckyPrize::Gun(kind) => arsenal.boost_wasted(kind),
+        LuckyPrize::Perk(PerkKind::Overdrive) => arsenal.all_endless(),
+        // The ones for the round also do their usual one-off when they're had,
+        // so they're worth having again.
+        LuckyPrize::Perk(kind) => kind.duration().is_some() && perks.lasting(kind),
+    }
+}
+
+/// A lucky box's prize, from `rng` and leaving out whatever's `wasted` on the
+/// payer: a gun `GUN_ODDS` of the time, any of them but the Annihilator alike,
+/// otherwise any perk alike.
+pub fn roll_prize(rng: &mut Rng, wasted: impl Fn(LuckyPrize) -> bool) -> LuckyPrize {
     if rng.unit() < GUN_ODDS {
-        let weight = |kind: GunKind| if kind == GunKind::Annihilator { ANNIHILATOR_WEIGHT } else { 1.0 };
+        let weight = |kind: GunKind| match kind {
+            _ if wasted(LuckyPrize::Gun(kind)) => 0.0,
+            GunKind::Annihilator => ANNIHILATOR_WEIGHT,
+            _ => 1.0,
+        };
         let total: f32 = GunKind::ALL.into_iter().map(weight).sum();
         let mut pick = rng.unit() * total;
         for kind in GunKind::ALL {
@@ -166,13 +185,15 @@ pub fn roll_prize(rng: &mut Rng) -> LuckyPrize {
         }
         LuckyPrize::Gun(GunKind::ALL[GunKind::ALL.len() - 1])
     } else {
-        let i = (rng.unit() * PerkKind::LASTING.len() as f32) as usize;
-        LuckyPrize::Perk(PerkKind::LASTING[i.min(PerkKind::LASTING.len() - 1)])
+        // Never empty: the ones for the round are always in it.
+        let perks: Vec<PerkKind> = PerkKind::LASTING.into_iter().filter(|&kind| !wasted(LuckyPrize::Perk(kind))).collect();
+        let i = (rng.unit() * perks.len() as f32) as usize;
+        LuckyPrize::Perk(perks[i.min(perks.len() - 1)])
     }
 }
 
 /// Gives a pirate a lucky box's prize: the gun boosted (see
-/// `Arsenal::grant_boosted`), or the perk for the rest of the run (see
+/// `Arsenal::grant_boosted`), or the perk for the run or the round (see
 /// `perks::grant_lasting`).
 pub fn grant_prize(prize: LuckyPrize, perks: &mut Perks, health: &mut Health, dash: &mut Dash, arsenal: &mut Arsenal, ability: &mut Ability) {
     match prize {
@@ -214,16 +235,19 @@ pub struct Survivor {
 pub enum LuckyPrize {
     /// A boosted ("MK II") version of this gun.
     Gun(GunKind),
-    /// This perk, lasting the rest of the run.
+    /// This perk, lasting the rest of the run, or only the round if it's
+    /// usually over at once (see `perks::grant_lasting`).
     Perk(PerkKind),
 }
 
 impl LuckyPrize {
-    /// The prize in words, e.g. "PULSE RIFLE MK II" or "OVERDRIVE FOR THE RUN".
+    /// The prize in words, e.g. "PULSE RIFLE MK II", "OVERDRIVE FOR THE RUN"
+    /// or "NANO PATCH FOR THE ROUND".
     pub fn name(self) -> String {
         match self {
             Self::Gun(kind) => kind.boosted_name(),
-            Self::Perk(kind) => format!("{} FOR THE RUN", kind.name()),
+            Self::Perk(kind) if kind.duration().is_some() => format!("{} FOR THE RUN", kind.name()),
+            Self::Perk(kind) => format!("{} FOR THE ROUND", kind.name()),
         }
     }
 
@@ -422,7 +446,7 @@ fn run_rounds(
         rounds.to_spawn = round_size(rounds.round, crew);
         rounds.spawn_timer = 0.0;
         let surge = if surge_round(rounds.round) { "SURGE  -  " } else { "" };
-        banner.show(format!("ROUND {}  -  {surge}{} guards inbound", rounds.round, rounds.to_spawn), ROUND_COLOR, 3.0);
+        banner.show(format!("ROUND {}  -  {surge}{} guards inbound", rounds.round, rounds.to_spawn), ROUND_COLOR, ROUND_BANNER);
     }
 
     let standing = station_guards(guards.iter());
@@ -460,7 +484,7 @@ fn run_rounds(
     rounds.round += 1;
     rounds.fighting = false;
     rounds.break_left = BREAK;
-    let mut paid = false;
+    let (mut crew, mut paid, mut revived) = (0, 0, 0);
     let mut living: Vec<Vec2> = players.iter().filter(|(p, h, ..)| up(p, h)).map(|(_, _, t, ..)| t.translation.truncate()).collect();
     for (mut player, mut health, mut transform, mut arsenal, mut dash, survivor, perks) in &mut players {
         // Lucky perks that last the round are done with, fallen or not.
@@ -471,8 +495,10 @@ fn run_rounds(
         if player.status != PirateStatus::Active {
             continue;
         }
+        crew += 1;
         let pos = transform.translation.truncate();
         if health.is_dead() {
+            revived += 1;
             survivor.set_if_neq(Survivor { streak: 0 });
             let spot = revive_spot(&grid, &living);
             revive(&mut health, &mut dash, &mut transform, spot);
@@ -481,7 +507,7 @@ fn run_rounds(
         }
         survivor.streak = next_streak(survivor.streak);
         if streak_pays(survivor.streak) {
-            paid = true;
+            paid += 1;
             player.credits += STREAK_CREDITS;
             health.current = health.max;
             health.shield = health.max_shield;
@@ -489,12 +515,21 @@ fn run_rounds(
             fx(&mut commands, FxKind::Popup(STREAK_CREDITS), pos, 0.0, STREAK_COLOR);
         }
     }
-    let text = if paid {
-        format!("ROUND {round} SURVIVED  -  {STREAK_LENGTH} in a row: +{STREAK_CREDITS} cr, patched up, ammo refilled")
-    } else {
-        format!("ROUND {round} SURVIVED  -  the fallen are back up. Next round in {BREAK:.0}s")
-    };
-    banner.show(text, if paid { STREAK_COLOR } else { ROUND_COLOR }, 4.0);
+    banner.show(survived_text(round, crew, paid, revived), if paid > 0 { STREAK_COLOR } else { ROUND_COLOR }, 4.0);
+}
+
+/// The banner for a round survived, the same for everyone: how many of the
+/// `crew` had a streak `paid`, and whether any were `revived`.
+fn survived_text(round: u16, crew: usize, paid: usize, revived: usize) -> String {
+    let mut text = format!("ROUND {round} SURVIVED  -  ");
+    if paid > 0 {
+        let who = if paid < crew { format!("{paid} of {crew} pirates held ") } else { String::new() };
+        text += &format!("{who}{STREAK_LENGTH} in a row: +{STREAK_CREDITS} cr, patched up, ammo refilled\n");
+    }
+    if revived > 0 {
+        text += "The fallen are back up. ";
+    }
+    text + &format!("Next round in {BREAK:.0}s")
 }
 
 /// Where a fallen pirate gets back up: on open floor beside a crewmate who's
@@ -568,15 +603,15 @@ fn roll_lucky_boxes(
         if roll.left > 0.0 {
             continue;
         }
-        let prize = roll_prize(&mut rng);
+        let payer = players
+            .iter_mut()
+            .find(|(player, _, _, health, ..)| player.owner == roll.payer && player.status == PirateStatus::Active && !health.is_dead());
+        let prize = roll_prize(&mut rng, |prize| payer.as_ref().is_some_and(|(_, _, perks, _, _, arsenal, _)| wasted(prize, perks, arsenal)));
         lucky.rolling = false;
         lucky.prize = Some(prize);
         lucky.cooldown = LUCKY_COOLDOWN.ceil() as u32;
         commands.entity(entity).remove::<LuckyRoll>().insert(LuckyRest(LUCKY_COOLDOWN));
         let at = transform.translation.truncate();
-        let payer = players
-            .iter_mut()
-            .find(|(player, _, _, health, ..)| player.owner == roll.payer && player.status == PirateStatus::Active && !health.is_dead());
         let Some((_, transform, mut perks, mut health, mut dash, mut arsenal, mut ability)) = payer else {
             // Nobody to give it to: it fizzles on the box.
             fx(&mut commands, FxKind::Spark, at, 0.0, prize.color());
@@ -830,7 +865,7 @@ mod tests {
     #[test]
     fn prizes_are_mostly_guns_with_the_annihilator_rarer() {
         let mut rng = Rng::new(3);
-        let prizes: Vec<_> = (0..20_000).map(|_| roll_prize(&mut rng)).collect();
+        let prizes: Vec<_> = (0..20_000).map(|_| roll_prize(&mut rng, |_| false)).collect();
         let guns = |kind| prizes.iter().filter(|p| **p == LuckyPrize::Gun(kind)).count();
         let gun_share = prizes.iter().filter(|p| matches!(p, LuckyPrize::Gun(_))).count() as f32 / prizes.len() as f32;
         assert!((gun_share - GUN_ODDS).abs() < 0.02, "guns {gun_share}");
@@ -845,7 +880,75 @@ mod tests {
         assert!(!prizes.contains(&LuckyPrize::Perk(PerkKind::Cloak)), "a cloak can't last the run");
         // The same rolls from the same seed.
         let mut again = Rng::new(3);
-        assert!(prizes.iter().take(50).all(|&p| p == roll_prize(&mut again)));
+        assert!(prizes.iter().take(50).all(|&p| p == roll_prize(&mut again, |_| false)));
+    }
+
+    /// Nobody pays for what they have for the run already: a Shock Field, an
+    /// endless gun when they all are, or a MK II with nothing to refill.
+    #[test]
+    fn a_roll_leaves_out_what_would_do_nothing() {
+        let shock = LuckyPrize::Perk(PerkKind::ShockField);
+        let overdrive = LuckyPrize::Perk(PerkKind::Overdrive);
+        let mut perks = Perks::default();
+        let mut arsenal = Arsenal::new(&[GunKind::BlasterPistol, GunKind::PulseRifle]);
+        let rolls = |perks: &Perks, arsenal: &Arsenal| -> Vec<LuckyPrize> {
+            let mut rng = Rng::new(5);
+            (0..5_000).map(|_| roll_prize(&mut rng, |prize| wasted(prize, perks, arsenal))).collect()
+        };
+        let all = rolls(&perks, &arsenal);
+        for prize in GunKind::ALL.map(LuckyPrize::Gun).into_iter().chain(PerkKind::LASTING.map(LuckyPrize::Perk)) {
+            assert!(all.contains(&prize), "{prize:?} left out");
+        }
+
+        let (mut health, mut dash, mut ability) = (Health::new(100.0, 0.0), Dash::default(), Ability::default());
+        for kind in PerkKind::LASTING.into_iter().filter(|&k| k != PerkKind::Overdrive) {
+            perks::grant_lasting(kind, &mut perks, &mut health, &mut dash, &mut arsenal, &mut ability);
+        }
+        arsenal.grant_boosted(GunKind::BlasterPistol);
+        arsenal.grant_boosted(GunKind::PulseRifle);
+        arsenal.make_endless_in_hand();
+        let left = rolls(&perks, &arsenal);
+        assert!(!left.contains(&shock));
+        assert!(!left.contains(&LuckyPrize::Gun(GunKind::BlasterPistol)), "nothing to refill");
+        assert!(left.contains(&LuckyPrize::Gun(GunKind::PulseRifle)), "its spare rounds are worth it");
+        assert!(left.contains(&LuckyPrize::Perk(PerkKind::NanoPatch)), "patches them up again");
+        assert!(left.contains(&overdrive), "for the other gun");
+        arsenal.select(1);
+        arsenal.make_endless_in_hand();
+        assert!(!rolls(&perks, &arsenal).contains(&overdrive));
+    }
+
+    #[test]
+    fn a_prize_says_how_long_it_lasts() {
+        assert_eq!(LuckyPrize::Perk(PerkKind::ShockField).name(), "SHOCK FIELD FOR THE RUN");
+        for kind in [PerkKind::NanoPatch, PerkKind::Recharge, PerkKind::Resupply] {
+            assert_eq!(LuckyPrize::Perk(kind).name(), format!("{} FOR THE ROUND", kind.name()));
+        }
+    }
+
+    #[test]
+    fn the_survived_banner_says_only_what_happened() {
+        assert_eq!(survived_text(1, 1, 0, 0), "ROUND 1 SURVIVED  -  Next round in 15s");
+        assert_eq!(survived_text(2, 2, 0, 1), "ROUND 2 SURVIVED  -  The fallen are back up. Next round in 15s");
+        let reward = "3 in a row: +500 cr, patched up, ammo refilled";
+        assert_eq!(survived_text(3, 2, 2, 0), format!("ROUND 3 SURVIVED  -  {reward}\nNext round in 15s"));
+        assert_eq!(
+            survived_text(3, 2, 1, 1),
+            format!("ROUND 3 SURVIVED  -  1 of 2 pirates held {reward}\nThe fallen are back up. Next round in 15s")
+        );
+    }
+
+    /// A Gunner's challenge is offered once round 1's banner has had its time,
+    /// not over the top of it.
+    #[test]
+    fn the_first_challenge_waits_for_the_round_banner() {
+        let mut run = Run::new(1);
+        run.rounds().break_left = FIRST_BREAK;
+        run.run(FIRST_BREAK + ROUND_BANNER - 0.5);
+        assert!(run.rounds().fighting);
+        assert_eq!(run.count::<crate::challenge::Challenge>(), 0);
+        run.run(1.0);
+        assert_eq!(run.count::<crate::challenge::Challenge>(), 1);
     }
 
     /// A survival deck has its fixtures and lucky boxes and none of the heist:

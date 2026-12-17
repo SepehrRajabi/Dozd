@@ -579,6 +579,22 @@ impl Arsenal {
         carried.is_some()
     }
 
+    /// The slot `kind` is carried in, if it is, and whether it's boosted.
+    pub fn slot_of(&self, kind: GunKind) -> Option<(usize, bool)> {
+        self.guns.iter().position(|g| g.kind == kind).map(|i| (i, self.guns[i].boosted))
+    }
+
+    /// Whether a lucky box's `kind` would do nothing for this pirate: they
+    /// carry it boosted already, and it has no spare rounds to refill.
+    pub fn boost_wasted(&self, kind: GunKind) -> bool {
+        self.guns.iter().any(|g| g.kind == kind && g.boosted && g.spare.is_none())
+    }
+
+    /// Whether every gun carried never uses ammo already.
+    pub fn all_endless(&self) -> bool {
+        self.guns.iter().all(|g| g.endless)
+    }
+
     /// A lucky box's Overdrive, on the gun in hand: a full magazine, and no
     /// ammo used from it for the rest of the run.
     pub fn make_endless_in_hand(&mut self) {
@@ -619,7 +635,7 @@ impl Arsenal {
         &self.guns[self.current]
     }
 
-    fn select(&mut self, index: usize) {
+    pub fn select(&mut self, index: usize) {
         if index != self.current && index < self.guns.len() {
             // A reload cut short by the swap carries on in the holster, for
             // a Gunner who hot swaps.
@@ -999,8 +1015,10 @@ fn fire(
             }
 
             FireMode::Charge { radius, arc_damage, arc_reach, .. } => {
-                // Everything scales with the share of the magazine it burns.
-                let power = cells as f32 / magazine as f32;
+                // Everything scales with the cells it burns, as a share of a
+                // plain gun's magazine: a boosted one's extra cells go past a
+                // full charge, so it never hits softer for the same cells.
+                let power = cells as f32 / stats.magazine as f32;
                 spawn_nova(
                     &mut commands,
                     NovaOrb {
@@ -1335,8 +1353,6 @@ mod tests {
     use crate::room::NextSeed;
     use crate::{GamePlugins, GameState};
 
-    /// A resupply fills every magazine and packs every limited gun with as
-    /// many spare rounds as it carries, never taking any away.
     /// What a MK II gets is read off the plain and boosted gun, stat by
     /// stat, with no spare rounds to add on a gun that never runs dry.
     #[test]
@@ -1356,6 +1372,8 @@ mod tests {
         assert_eq!(spare.2, format!("+{}", was * (BOOST_RESERVE - 1)));
     }
 
+    /// A resupply fills every magazine and packs every limited gun with as
+    /// many spare rounds as it carries, never taking any away.
     #[test]
     fn resupply_fills_every_gun() {
         let kinds = [GunKind::BlasterPistol, GunKind::PulseRifle, GunKind::GrenadeLauncher];
@@ -1599,6 +1617,43 @@ mod tests {
         for damage in fired {
             assert!((damage - expected).abs() < 1e-4, "shot for {damage}, expected {expected}");
         }
+    }
+
+    /// A boosted Nova Cannon's orb hits `BOOST_DAMAGE` times as hard as a plain
+    /// one's for the same cells, with the same blast; its extra cells add more.
+    #[test]
+    fn a_boosted_nova_hits_harder_for_the_same_cells() {
+        let orb = |boosted: bool, cells: u32| {
+            let mut app = App::new();
+            let loadout = Loadout { guns: vec![GunKind::NovaCannon], ..Loadout::new(PirateClass::Hacker) };
+            app.add_plugins((MinimalPlugins, StatesPlugin))
+                .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(1.0 / 60.0)))
+                .add_plugins(GamePlugins)
+                .insert_resource(Loadouts([(HOST_ID, loadout)].into_iter().collect()))
+                .insert_resource(NextSeed(7))
+                .insert_resource(Rng::new(7));
+            app.world_mut().trigger(StartSession(NetMode::Solo));
+            for _ in 0..5 {
+                app.update();
+            }
+            let FireMode::Charge { cell_time, .. } = NOVA_CANNON.mode else { panic!("charges") };
+            let mut arsenals = app.world_mut().query::<&mut Arsenal>();
+            let mut arsenal = arsenals.single_mut(app.world_mut()).unwrap();
+            // In hand whatever the loadout came to.
+            arsenal.guns = vec![Gun::new(GunKind::NovaCannon, boosted)];
+            arsenal.current = 0;
+            // Built up and let go of, part way into the last cell.
+            arsenal.charge = cell_time * (cells as f32 - 0.5);
+            app.update();
+            let orb = app.world_mut().query::<&NovaOrb>().single(app.world()).expect("one orb");
+            (orb.damage, orb.radius, orb.knockback)
+        };
+        for cells in 1..=NOVA_CANNON.magazine {
+            let (plain, boosted) = (orb(false, cells), orb(true, cells));
+            assert!((boosted.0 - plain.0 * BOOST_DAMAGE).abs() < 1e-2, "{cells} cells: {} against {}", boosted.0, plain.0);
+            assert_eq!((boosted.1, boosted.2), (plain.1, plain.2), "{cells} cells: blast");
+        }
+        assert!(orb(true, 6).0 > orb(true, 4).0);
     }
 
     /// A challenge's damage reward multiplies a pirate's shots on top of their

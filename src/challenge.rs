@@ -20,10 +20,14 @@ use crate::mission::Banner;
 use crate::net::authority;
 use crate::player::{PirateStatus, Player};
 use crate::room::Heist;
+use crate::survival::{FIRST_BREAK, ROUND_BANNER, RunMode};
 use crate::{GameState, Level};
 
 /// Seconds after the crew reaches a deck before its challenges are offered.
 pub const OFFER_DELAY: f32 = 10.0;
+/// The same in a survival run: once round 1's banner has had its time, as
+/// there's only room for one.
+const SURVIVAL_OFFER_DELAY: f32 = FIRST_BREAK + ROUND_BANNER;
 /// Seconds the offer and completion banners stay up.
 const BANNER_SECS: f32 = 5.0;
 const BANNER_COLOR: Color = Color::srgb(1.0, 0.8, 0.3);
@@ -363,12 +367,13 @@ fn reset_challenges(mut log: ResMut<ChallengeLog>) {
     *log = ChallengeLog::default();
 }
 
-/// Offers the catalog `OFFER_DELAY` after the crew reaches each deck: every
-/// challenge someone in the crew can complete, once per deck.
+/// Offers the catalog `OFFER_DELAY` after the crew reaches each deck (in
+/// survival, `SURVIVAL_OFFER_DELAY`): every challenge someone in the crew can complete, once per deck.
 fn offer_challenges(
     mut commands: Commands,
     time: Res<Time>,
     heist: Res<Heist>,
+    run_mode: Res<RunMode>,
     mut log: ResMut<ChallengeLog>,
     mut banner: ResMut<Banner>,
     players: Query<(&Player, &Health)>,
@@ -381,7 +386,11 @@ fn offer_challenges(
         log.offered_here = false;
     }
     log.on_deck += dt;
-    if log.offered_here || log.on_deck < OFFER_DELAY {
+    let delay = match *run_mode {
+        RunMode::Heist => OFFER_DELAY,
+        RunMode::Survival => SURVIVAL_OFFER_DELAY,
+    };
+    if log.offered_here || log.on_deck < delay {
         return;
     }
     log.offered_here = true;
@@ -636,6 +645,7 @@ mod tests {
                 .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(STEP)))
                 .insert_resource(NetMode::Solo)
                 .init_resource::<Heist>()
+                .init_resource::<RunMode>()
                 .init_resource::<Banner>()
                 .add_message::<CrewHit>()
                 .init_state::<GameState>()

@@ -271,8 +271,9 @@ them:
 - **A gun, MK II** (most of the time; the Annihilator only rarely): it waits
   over the box for 6 s. Switch to the slot you want it in and press E to take
   it; if you carry that gun already, that one is boosted and refilled instead.
-  Leave it and it's gone. Only whoever paid can take it. A MK II gun hits 50% harder, holds half as many rounds again,
-  reloads a quarter faster and carries twice the spare rounds.
+  Leave it and it's gone. Only whoever paid can take it. A MK II gun hits 50%
+  harder, holds half as many rounds again, reloads a quarter faster and
+  carries twice the spare rounds.
 - **A perk that lasts:** it never runs out and survives going down.
   Overdrive is for one gun, for the rest of the run: it waits over the box
   like a gun, and the slot you're holding when you press E never uses ammo
@@ -284,10 +285,14 @@ them:
   ROUND beside each. Cloak is never a prize: the first shot gives it away, so
   it can't last.
 
+A roll never comes up with something that would do nothing for you: a Shock
+Field you have already, Overdrive when every gun is endless, or a MK II you
+carry that has no spare rounds to refill.
+
 The prize shows over the box until it's ready again, about 8 s later, with
 exactly what it changes under its name: each stat as it was, then the change
 in green (e.g. "DAMAGE 14 -> +7", "RELOAD 0.9s -> -0.2s", or for a perk
-"LASTS 12s -> the whole run"). Go down while it rolls and the prize is lost.
+"LASTS 8s -> the whole run"). Go down while it rolls and the prize is lost.
 
 Built with Rust and [Bevy](https://bevyengine.org/); LAN multiplayer uses
 [bevy_replicon](https://github.com/projectharmonia/bevy_replicon).

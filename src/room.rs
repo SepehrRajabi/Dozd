@@ -468,8 +468,17 @@ fn crew_tiles(grid: &RoomGrid, players: &Query<(&Transform, &Health, &Player)>) 
 }
 
 /// Keeps the crew's paths to itself up to date: when the crew moves to other
-/// tiles or the gate opens or shuts. Blockades don't come into it.
-fn update_crew_paths(grid: Res<RoomGrid>, mut paths: ResMut<CrewPaths>, players: Query<(&Transform, &Health, &Player)>) {
+/// tiles or the gate opens or shuts. Blockades don't come into it. Only while
+/// there's a hacked guard to use them: nobody else does.
+fn update_crew_paths(
+    grid: Res<RoomGrid>,
+    mut paths: ResMut<CrewPaths>,
+    players: Query<(&Transform, &Health, &Player)>,
+    guards: Query<(&Enemy, &Health)>,
+) {
+    if !guards.iter().any(|(enemy, health)| enemy.is_hacked() && !health.is_dead()) {
+        return;
+    }
     let targets = crew_tiles(&grid, &players);
     let field = &mut paths.0;
     if field.targets != targets || field.gate_open != grid.gate_open {
